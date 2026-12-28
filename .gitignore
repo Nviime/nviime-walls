@@ -1,0 +1,26 @@
+# Build outputs
+manual-build/
+*.apk
+*.apk.idsig
+*.aab
+*.dex
+*.jar
+*.class
+
+# Signing / secrets — never commit
+*.keystore
+*.jks
+.keystore-pass.txt
+backend/.owner-token.txt
+.owner-token.txt
+.env
+*.env
+local.properties
+
+# Bulk seed image folders (bundled app assets live in app/src/main/assets)
+seeds-*/
+
+# OS / editor
+.DS_Store
+.idea/
+*.iml
