@@ -32,6 +32,7 @@ import android.graphics.drawable.GradientDrawable
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.text.Editable
@@ -46,6 +47,8 @@ import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.webkit.MimeTypeMap
 import android.widget.Button
@@ -250,13 +253,69 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+    /**
+     * True edge-to-edge (v1.29 fix): v1.28 only set the legacy
+     * LAYOUT_FULLSCREEN flag, so on the OnePlus the window was
+     * letterboxed below the camera cutout / status area and Preview
+     * showed a black bar across the top. Now: decor does not fit
+     * system windows, bars are transparent, and the layout extends
+     * into the display cutout on the short edges, so the wallpaper
+     * (static ImageView and live TextureView, both MATCH_PARENT
+     * center-crop) fills the physical screen including behind the
+     * status bar and camera. Immersive hides both bars (swipe
+     * reveals them transiently); exiting restores transparent bars
+     * over the wallpaper/detail.
+     */
+    private fun applyEdgeToEdge(immersive: Boolean) {
         window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = BG
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= 28) {
+            val attrs = window.attributes
+            attrs.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = attrs
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+            val controller = window.insetsController
+            if (controller != null) {
+                controller.systemBarsBehavior =
+                    android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (immersive) {
+                    controller.hide(
+                        WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
+                    )
+                } else {
+                    controller.show(
+                        WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
+                    )
+                }
+            }
+        }
+        // Legacy flags as well: needed pre-API 30, harmless alongside
+        // the insets controller on newer versions, and they keep the
+        // layout stable (no resize jump) when bars hide/show.
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility =
-            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+            (if (immersive) {
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            } else 0)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Re-hide bars if a swipe revealed them during full preview.
+        if (hasFocus && fullPreview) applyEdgeToEdge(immersive = true)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        applyEdgeToEdge(immersive = false)
         loadFavorites()
         refresh()
     }
@@ -961,6 +1020,7 @@ class MainActivity : Activity() {
     // ---------- gallery ----------
 
     private fun buildGallery() {
+        applyEdgeToEdge(immersive = false)
         stopPreviewPlayer()
         blurViews.clear()
         val screen = FrameLayout(this).apply {
@@ -1737,6 +1797,13 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, dp(18))
             clipChildren = false
             clipToPadding = false
+            // Edge-to-edge: keep the dock the same 18dp above the
+            // navigation/gesture bar as before, not under it.
+            setOnApplyWindowInsetsListener { v, insets ->
+                @Suppress("DEPRECATION")
+                v.setPadding(0, 0, 0, dp(18) + insets.systemWindowInsetBottom)
+                insets
+            }
         }
         // Geometry by construction (v1.13): 60dp circles, 69dp step =
         // 9dp clear gap between neighbours, NO overlap. Row 336dp,
@@ -1965,7 +2032,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(0, dp(14), 0, 0)
         })
-        hero.addView(label("Version 1.28", 14f, CYAN, bold = true).apply {
+        hero.addView(label("Version 1.29", 14f, CYAN, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(4), 0, 0)
         })
@@ -2025,15 +2092,32 @@ class MainActivity : Activity() {
         }, bottomDp = 6)
 
         col.addView(settingsSectionLabel("ABOUT"))
-        addRow(settingRow(IconKind.GRID, "About", "Nviime Walls v1.28 · HD & 4K wallpapers, shared online", null))
+        addRow(settingRow(IconKind.GRID, "About", "Nviime Walls v1.29 · HD & 4K wallpapers, shared online", null))
         box.addView(col)
     }
 
     // ---------- preview ----------
 
+    /** Center-crop a live video TextureView to its full size. */
+    private fun applyTextureCrop(texture: TextureView, vw: Int, vh: Int) {
+        if (vw <= 0 || vh <= 0 || texture.width <= 0 || texture.height <= 0) return
+        val scale = max(
+            texture.width.toFloat() / vw,
+            texture.height.toFloat() / vh
+        )
+        val m = Matrix()
+        m.setScale(
+            vw * scale / texture.width,
+            vh * scale / texture.height,
+            texture.width / 2f, texture.height / 2f
+        )
+        texture.setTransform(m)
+    }
+
     /** Reference detail: full-bleed image, circular top buttons,
      *  bottom glass card with Save / Export / Apply Wallpaper. */
     private fun buildPreview(item: WallpaperItem) {
+        applyEdgeToEdge(immersive = false)
         stopPreviewPlayer()
         previewing = true
         blurViews.clear()
@@ -2064,19 +2148,7 @@ class MainActivity : Activity() {
                                         isLooping = true
                                         setVolume(0f, 0f)
                                         setOnVideoSizeChangedListener { _, vw, vh ->
-                                            if (vw > 0 && vh > 0 && texture.width > 0) {
-                                                val scale = max(
-                                                    texture.width.toFloat() / vw,
-                                                    texture.height.toFloat() / vh
-                                                )
-                                                val m = Matrix()
-                                                m.setScale(
-                                                    vw * scale / texture.width,
-                                                    vh * scale / texture.height,
-                                                    texture.width / 2f, texture.height / 2f
-                                                )
-                                                texture.setTransform(m)
-                                            }
+                                            applyTextureCrop(texture, vw, vh)
                                         }
                                         setOnPreparedListener { it.start() }
                                         setOnErrorListener { _, _, _ -> true }
@@ -2091,7 +2163,14 @@ class MainActivity : Activity() {
                         }
                     }.start()
                 }
-                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                    // View can grow into the cutout/status area when
+                    // bars hide; keep the video center-cropped to the
+                    // full physical size, never letterboxed.
+                    val vw = previewPlayer?.videoWidth ?: 0
+                    val vh = previewPlayer?.videoHeight ?: 0
+                    if (vw > 0 && vh > 0) applyTextureCrop(texture, vw, vh)
+                }
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                     stopPreviewPlayer()
                     return true
@@ -2113,6 +2192,14 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(46), dp(16), dp(10))
+            // Wallpaper fills behind status/cutout; buttons stay
+            // below whichever is taller (status bar or cutout).
+            setOnApplyWindowInsetsListener { v, insets ->
+                @Suppress("DEPRECATION")
+                val top = max(dp(46), insets.systemWindowInsetTop + dp(10))
+                v.setPadding(dp(16), top, dp(16), dp(10))
+                insets
+            }
         }
         val back = glassCircleButton(IconKind.BACK, 48, "Back", image) {
             fullPreview = false
@@ -2139,6 +2226,11 @@ class MainActivity : Activity() {
         // Bottom glass card with margin from edges (reference).
         val cardWrap = FrameLayout(this).apply {
             setPadding(dp(16), 0, dp(16), dp(22))
+            setOnApplyWindowInsetsListener { v, insets ->
+                @Suppress("DEPRECATION")
+                v.setPadding(dp(16), 0, dp(16), dp(22) + insets.systemWindowInsetBottom)
+                insets
+            }
         }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2369,10 +2461,8 @@ class MainActivity : Activity() {
             topScrim.visibility = View.VISIBLE
             topBar.visibility = View.VISIBLE
             cardWrap.visibility = View.VISIBLE
-            window.navigationBarColor = BG
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility =
-                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            // Bars back, transparent over the wallpaper.
+            applyEdgeToEdge(immersive = false)
             invalidateBlurViews()
         }
         exitFullPreview = { exitPreview() }
@@ -2382,15 +2472,9 @@ class MainActivity : Activity() {
             topScrim.visibility = View.GONE
             topBar.visibility = View.GONE
             cardWrap.visibility = View.GONE
-            window.navigationBarColor = Color.TRANSPARENT
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility =
-                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                View.SYSTEM_UI_FLAG_FULLSCREEN or
-                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            // True immersive edge-to-edge incl. cutout area: no
+            // black bar at the top, wallpaper fills the screen.
+            applyEdgeToEdge(immersive = true)
             hint.visibility = View.VISIBLE
             hint.alpha = 1f
             hint.animate().cancel()
