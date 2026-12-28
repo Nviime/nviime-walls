@@ -267,57 +267,81 @@ class MainActivity : Activity() {
      * over the wallpaper/detail.
      */
     private fun applyEdgeToEdge(immersive: Boolean) {
-        window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = Color.TRANSPARENT
-        if (Build.VERSION.SDK_INT >= 28) {
-            val attrs = window.attributes
-            attrs.layoutInDisplayCutoutMode =
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            window.attributes = attrs
-        }
-        if (Build.VERSION.SDK_INT >= 30) {
-            window.setDecorFitsSystemWindows(false)
-            val controller = window.insetsController
-            if (controller != null) {
-                controller.systemBarsBehavior =
-                    android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                if (immersive) {
-                    controller.hide(
-                        WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
-                    )
-                } else {
-                    controller.show(
-                        WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
-                    )
-                }
+        // v1.30 crash hardening: v1.29 crashed on launch on the
+        // OnePlus 15. Every window call below is isolated in its
+        // own try/catch (Throwable, so even NoSuchMethodError /
+        // linkage errors on OEM builds cannot take the app down),
+        // with strict SDK guards and null checks. If any piece
+        // fails, the app still opens normally; worst case the
+        // preview keeps a bar instead of crashing.
+        try {
+            val w = window ?: return
+            try { w.statusBarColor = Color.TRANSPARENT } catch (t: Throwable) {}
+            try { w.navigationBarColor = Color.TRANSPARENT } catch (t: Throwable) {}
+            if (Build.VERSION.SDK_INT >= 28) {
+                try {
+                    val attrs = w.attributes
+                    if (attrs != null &&
+                        attrs.layoutInDisplayCutoutMode !=
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    ) {
+                        attrs.layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        w.attributes = attrs
+                    }
+                } catch (t: Throwable) {}
             }
+            if (Build.VERSION.SDK_INT >= 30) {
+                try { w.setDecorFitsSystemWindows(false) } catch (t: Throwable) {}
+                try {
+                    val controller = w.insetsController
+                    if (controller != null) {
+                        try {
+                            controller.systemBarsBehavior =
+                                android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        } catch (t: Throwable) {}
+                        try {
+                            val types = WindowInsets.Type.statusBars() or
+                                WindowInsets.Type.navigationBars()
+                            if (immersive) controller.hide(types) else controller.show(types)
+                        } catch (t: Throwable) {}
+                    }
+                } catch (t: Throwable) {}
+            }
+            try {
+                val decor = w.decorView
+                if (decor != null) {
+                    @Suppress("DEPRECATION")
+                    decor.systemUiVisibility =
+                        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                        View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                        (if (immersive) {
+                            View.SYSTEM_UI_FLAG_FULLSCREEN or
+                            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        } else 0)
+                }
+            } catch (t: Throwable) {}
+        } catch (t: Throwable) {
+            // Never let edge-to-edge setup crash startup.
         }
-        // Legacy flags as well: needed pre-API 30, harmless alongside
-        // the insets controller on newer versions, and they keep the
-        // layout stable (no resize jump) when bars hide/show.
-        @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility =
-            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-            (if (immersive) {
-                View.SYSTEM_UI_FLAG_FULLSCREEN or
-                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-            } else 0)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         // Re-hide bars if a swipe revealed them during full preview.
-        if (hasFocus && fullPreview) applyEdgeToEdge(immersive = true)
+        try {
+            if (hasFocus && fullPreview) applyEdgeToEdge(immersive = true)
+        } catch (t: Throwable) {}
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        applyEdgeToEdge(immersive = false)
         loadFavorites()
         refresh()
+        // After content exists; hardened so it can never crash launch.
+        applyEdgeToEdge(immersive = false)
     }
 
     @Deprecated("Deprecated in Java")
@@ -1800,8 +1824,11 @@ class MainActivity : Activity() {
             // Edge-to-edge: keep the dock the same 18dp above the
             // navigation/gesture bar as before, not under it.
             setOnApplyWindowInsetsListener { v, insets ->
-                @Suppress("DEPRECATION")
-                v.setPadding(0, 0, 0, dp(18) + insets.systemWindowInsetBottom)
+                try {
+                    @Suppress("DEPRECATION")
+                    val bottom = dp(18) + insets.systemWindowInsetBottom
+                    if (v.paddingBottom != bottom) v.setPadding(0, 0, 0, bottom)
+                } catch (t: Throwable) {}
                 insets
             }
         }
@@ -2032,7 +2059,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(0, dp(14), 0, 0)
         })
-        hero.addView(label("Version 1.29", 14f, CYAN, bold = true).apply {
+        hero.addView(label("Version 1.30", 14f, CYAN, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(4), 0, 0)
         })
@@ -2092,7 +2119,7 @@ class MainActivity : Activity() {
         }, bottomDp = 6)
 
         col.addView(settingsSectionLabel("ABOUT"))
-        addRow(settingRow(IconKind.GRID, "About", "Nviime Walls v1.29 · HD & 4K wallpapers, shared online", null))
+        addRow(settingRow(IconKind.GRID, "About", "Nviime Walls v1.30 · HD & 4K wallpapers, shared online", null))
         box.addView(col)
     }
 
@@ -2195,9 +2222,11 @@ class MainActivity : Activity() {
             // Wallpaper fills behind status/cutout; buttons stay
             // below whichever is taller (status bar or cutout).
             setOnApplyWindowInsetsListener { v, insets ->
-                @Suppress("DEPRECATION")
-                val top = max(dp(46), insets.systemWindowInsetTop + dp(10))
-                v.setPadding(dp(16), top, dp(16), dp(10))
+                try {
+                    @Suppress("DEPRECATION")
+                    val top = max(dp(46), insets.systemWindowInsetTop + dp(10))
+                    if (v.paddingTop != top) v.setPadding(dp(16), top, dp(16), dp(10))
+                } catch (t: Throwable) {}
                 insets
             }
         }
@@ -2227,8 +2256,13 @@ class MainActivity : Activity() {
         val cardWrap = FrameLayout(this).apply {
             setPadding(dp(16), 0, dp(16), dp(22))
             setOnApplyWindowInsetsListener { v, insets ->
-                @Suppress("DEPRECATION")
-                v.setPadding(dp(16), 0, dp(16), dp(22) + insets.systemWindowInsetBottom)
+                try {
+                    @Suppress("DEPRECATION")
+                    val bottom = dp(22) + insets.systemWindowInsetBottom
+                    if (v.paddingBottom != bottom) {
+                        v.setPadding(dp(16), 0, dp(16), bottom)
+                    }
+                } catch (t: Throwable) {}
                 insets
             }
         }
