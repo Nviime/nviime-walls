@@ -37,7 +37,10 @@ import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
@@ -131,6 +134,9 @@ class MainActivity : Activity() {
     private var onlineLoading = true
     private var onlineOk = false
     private var previewing = false
+    /** True while the detail wallpaper is shown truly full screen (no UI). */
+    private var fullPreview = false
+    private var exitFullPreview: (() -> Unit)? = null
 
     private var searchQuery = ""
     /** Reference home tabs: "All", "Trending" (newest), "Popular" (favorites/featured). */
@@ -272,7 +278,9 @@ class MainActivity : Activity() {
     }
 
     override fun onBackPressed() {
-        if (previewing) {
+        if (fullPreview) {
+            exitFullPreview?.invoke()
+        } else if (previewing) {
             previewing = false
             buildGallery()
         } else if (settingsOpen || selectedCategory != null || searchQuery.isNotBlank()) {
@@ -1957,7 +1965,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(0, dp(14), 0, 0)
         })
-        hero.addView(label("Version 1.27", 14f, CYAN, bold = true).apply {
+        hero.addView(label("Version 1.28", 14f, CYAN, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(4), 0, 0)
         })
@@ -2017,7 +2025,7 @@ class MainActivity : Activity() {
         }, bottomDp = 6)
 
         col.addView(settingsSectionLabel("ABOUT"))
-        addRow(settingRow(IconKind.GRID, "About", "Nviime Walls v1.27 · HD & 4K wallpapers, shared online", null))
+        addRow(settingRow(IconKind.GRID, "About", "Nviime Walls v1.28 · HD & 4K wallpapers, shared online", null))
         box.addView(col)
     }
 
@@ -2107,6 +2115,8 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(46), dp(16), dp(10))
         }
         val back = glassCircleButton(IconKind.BACK, 48, "Back", image) {
+            fullPreview = false
+            exitFullPreview = null
             previewing = false
             buildGallery()
         }
@@ -2173,6 +2183,42 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(8) })
         card.addView(titleRow)
+
+        // Preview pill: full-width liquid-glass row above the actions, so
+        // Save / Export / Apply keep their exact layout. Opens the true
+        // full-screen preview (no UI) before saving or applying.
+        var enterFullPreview: () -> Unit = {}
+        val previewBtn = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = LiquidGlassDrawable(
+                resources.displayMetrics.density, 24,
+                intArrayOf(0x4DFFFFFF, 0x33FFFFFF, 0x26FFFFFF),
+                0x80FFFFFF.toInt(), sheenAlpha = 0x26,
+                backdropRoot = { image },
+                backdrop = { c: Canvas -> image.draw(c) },
+                fallbackColors = intArrayOf(
+                    0xFF2A6B60.toInt(), 0xFF1E554C.toInt(), 0xFF17453E.toInt()
+                )
+            )
+            clipRounded(this, 24)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Preview full screen"
+            addView(
+                IconView(this@MainActivity, IconKind.EYE, Color.WHITE, strokeUnits = 1.9f),
+                LinearLayout.LayoutParams(dp(25), dp(25)).apply { marginEnd = dp(9) }
+            )
+            addView(label("Preview", 16f, Color.WHITE, bold = true).apply {
+                includeFontPadding = false
+                maxLines = 1
+            })
+            setOnClickListener { enterFullPreview() }
+        }
+        registerBlurView(previewBtn)
+        card.addView(previewBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(48)
+        ).apply { topMargin = dp(18) })
 
         // Action row: Save (heart) / Export (download) / Apply Wallpaper pill.
         // Top-aligned: circles and the pill container share the same top
@@ -2283,6 +2329,115 @@ class MainActivity : Activity() {
         frame.addView(cardWrap, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
         ))
+
+        // ---- Full-screen preview: wallpaper only, zero UI ----
+        // Hint pill, shown briefly on entry then faded out.
+        val hint = label("Tap to exit preview", 14f, Color.WHITE, bold = true).apply {
+            background = rounded(0x99000000.toInt(), 20, 0x66FFFFFF.toInt())
+            setPadding(dp(16), dp(9), dp(16), dp(9))
+            visibility = View.GONE
+            alpha = 0f
+        }
+        frame.addView(hint, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        ).apply { bottomMargin = dp(40) })
+
+        // Pinch zoom / pan state (static images only; live keeps playing).
+        var zoom = 1f
+        fun clampPan() {
+            val maxX = image.width * (zoom - 1f) / 2f
+            val maxY = image.height * (zoom - 1f) / 2f
+            image.translationX = image.translationX.coerceIn(-maxX, maxX)
+            image.translationY = image.translationY.coerceIn(-maxY, maxY)
+        }
+        fun applyZoom() {
+            image.scaleX = zoom
+            image.scaleY = zoom
+            if (zoom <= 1f) { image.translationX = 0f; image.translationY = 0f }
+            clampPan()
+        }
+        fun resetZoom() { zoom = 1f; applyZoom() }
+
+        fun exitPreview() {
+            if (!fullPreview) return
+            fullPreview = false
+            resetZoom()
+            hint.animate().cancel()
+            hint.alpha = 0f
+            hint.visibility = View.GONE
+            topScrim.visibility = View.VISIBLE
+            topBar.visibility = View.VISIBLE
+            cardWrap.visibility = View.VISIBLE
+            window.navigationBarColor = BG
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            invalidateBlurViews()
+        }
+        exitFullPreview = { exitPreview() }
+        enterFullPreview = {
+            fullPreview = true
+            resetZoom()
+            topScrim.visibility = View.GONE
+            topBar.visibility = View.GONE
+            cardWrap.visibility = View.GONE
+            window.navigationBarColor = Color.TRANSPARENT
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            hint.visibility = View.VISIBLE
+            hint.alpha = 1f
+            hint.animate().cancel()
+            hint.animate().alpha(0f).setStartDelay(1500).setDuration(600)
+                .withEndAction { hint.visibility = View.GONE }.start()
+        }
+
+        val scaleDetector = ScaleGestureDetector(this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    if (item.isLive) return true
+                    zoom = (zoom * detector.scaleFactor).coerceIn(1f, 4f)
+                    applyZoom()
+                    return true
+                }
+            })
+        val gestureDetector = GestureDetector(this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean = true
+                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    exitPreview()
+                    return true
+                }
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    if (!item.isLive) {
+                        zoom = if (zoom > 1f) 1f else 2.5f
+                        applyZoom()
+                    }
+                    return true
+                }
+                override fun onScroll(
+                    e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float
+                ): Boolean {
+                    if (!item.isLive && zoom > 1f) {
+                        image.translationX -= dx
+                        image.translationY -= dy
+                        clampPan()
+                    }
+                    return true
+                }
+            })
+        frame.setOnTouchListener { _, event ->
+            if (!fullPreview) return@setOnTouchListener false
+            scaleDetector.onTouchEvent(event)
+            gestureDetector.onTouchEvent(event)
+            true
+        }
         setContentView(frame)
     }
 

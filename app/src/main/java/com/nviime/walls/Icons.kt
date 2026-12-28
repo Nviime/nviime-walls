@@ -13,7 +13,7 @@ import android.view.View
 enum class IconKind {
     HOME, GRID, HEART, PLUS, SEARCH, REFRESH, BACK, SHARE, TRASH, DOWNLOAD, CHEVRON_RIGHT,
     IMAGE, LAYERS, LAYERS_OUTLINE, TOGGLES, SPARKLE, COMPASS, PERSON, INFO, SEND,
-    GITHUB, TELEGRAM, YOUTUBE, TIKTOK
+    GITHUB, TELEGRAM, YOUTUBE, TIKTOK, EYE
 }
 
 /**
@@ -206,6 +206,20 @@ class IconView(
             IconKind.TELEGRAM -> drawTelegram(canvas)
             IconKind.YOUTUBE -> drawYoutube(canvas)
             IconKind.TIKTOK -> drawTiktok(canvas)
+            IconKind.EYE -> {
+                // Almond eye outline + iris, same rounded stroke style.
+                val eye = Path().apply {
+                    moveTo(2.8f, 12f)
+                    cubicTo(5.6f, 6.8f, 8.6f, 4.9f, 12f, 4.9f)
+                    cubicTo(15.4f, 4.9f, 18.4f, 6.8f, 21.2f, 12f)
+                    cubicTo(18.4f, 17.2f, 15.4f, 19.1f, 12f, 19.1f)
+                    cubicTo(8.6f, 19.1f, 5.6f, 17.2f, 2.8f, 12f)
+                    close()
+                }
+                canvas.drawPath(eye, strokePaint)
+                canvas.drawCircle(12f, 12f, 3.4f, strokePaint)
+                canvas.drawCircle(12f, 12f, 1.1f, fillPaint)
+            }
             IconKind.CHEVRON_RIGHT -> {
                 val chevron = Path().apply {
                     moveTo(9.2f, 5.4f)
