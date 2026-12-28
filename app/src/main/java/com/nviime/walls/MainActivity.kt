@@ -1901,6 +1901,32 @@ class MainActivity : Activity() {
         return row
     }
 
+    /** Emblem logo view (app icon), circle-clipped, for Settings. */
+    private fun emblemView(sizeDp: Int): ImageView = ImageView(this).apply {
+        try {
+            setImageDrawable(packageManager.getApplicationIcon(packageName))
+        } catch (e: Exception) {
+            setBackgroundColor(ACCENT)
+        }
+        scaleType = ImageView.ScaleType.CENTER_CROP
+        clipRounded(this, sizeDp / 2)
+        contentDescription = "Nviime Walls logo"
+    }
+
+    private fun openUrl(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: Exception) {
+            toast("Could not open link")
+        }
+    }
+
+    private fun settingsSectionLabel(text: String): TextView =
+        label(text, 12.5f, ACCENT_LIGHT, bold = true).apply {
+            letterSpacing = 0.14f
+            setPadding(dp(4), dp(10), 0, dp(10))
+        }
+
     private fun buildSettings(box: LinearLayout) {
         box.addView(pageHeader("Settings", "Nviime Walls") { goHome(false) })
         val col = LinearLayout(this).apply {
@@ -1913,11 +1939,74 @@ class MainActivity : Activity() {
                 if (onlineItems.size == 1) "" else "s"
             else -> "Online gallery unreachable"
         }
-        fun addRow(row: View) {
+        fun addRow(row: View, bottomDp: Int = 12) {
             col.addView(row, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) })
+            ).apply { bottomMargin = dp(bottomDp) })
         }
+
+        // Hero: emblem logo + app name + version.
+        val hero = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = liquidGlassPanel(28)
+            setPadding(dp(20), dp(24), dp(20), dp(22))
+        }
+        hero.addView(emblemView(92), LinearLayout.LayoutParams(dp(92), dp(92)))
+        hero.addView(label("Nviime Walls", 26f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(14), 0, 0)
+        })
+        hero.addView(label("Version 1.27", 14f, CYAN, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, 0)
+        })
+        hero.addView(label("HD & 4K wallpapers · Live wallpapers", 13.5f, MUTED).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, 0)
+        })
+        addRow(hero, bottomDp = 6)
+
+        // Developer card.
+        col.addView(settingsSectionLabel("DEVELOPER"))
+        val devCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = liquidGlass(24)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        devCard.addView(emblemView(64), LinearLayout.LayoutParams(dp(64), dp(64)).apply {
+            marginEnd = dp(16)
+        })
+        val devTexts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        devTexts.addView(label("Nviime", 20f, Color.WHITE, bold = true))
+        devTexts.addView(label("Developer", 14f, MUTED).apply { setPadding(0, dp(2), 0, 0) })
+        devCard.addView(devTexts, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+        ))
+        devCard.addView(label("DEV", 11f, Color.WHITE, bold = true).apply {
+            background = rounded(ACCENT, 12)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+        })
+        addRow(devCard, bottomDp = 6)
+
+        // Social / dev links.
+        col.addView(settingsSectionLabel("CONNECT"))
+        addRow(settingRow(IconKind.GITHUB, "GitHub", "github.com/Nviime/nviime-walls") {
+            openUrl("https://github.com/Nviime/nviime-walls")
+        })
+        addRow(settingRow(IconKind.TELEGRAM, "Telegram", "@Nviime") {
+            openUrl("https://t.me/Nviime")
+        })
+        addRow(settingRow(IconKind.YOUTUBE, "YouTube", "@clemsfrias") {
+            openUrl("https://www.youtube.com/@clemsfrias")
+        })
+        addRow(settingRow(IconKind.TIKTOK, "TikTok", "@3nvime") {
+            openUrl("https://www.tiktok.com/@3nvime")
+        }, bottomDp = 6)
+
+        // Gallery settings (existing functions, kept).
+        col.addView(settingsSectionLabel("GALLERY"))
         addRow(settingRow(IconKind.IMAGE, "Online gallery", statusLine, null))
         addRow(settingRow(IconKind.REFRESH, "Refresh gallery", "Fetch the latest wallpapers") {
             toast("Refreshing gallery…")
@@ -1925,8 +2014,10 @@ class MainActivity : Activity() {
         })
         addRow(settingRow(IconKind.DOWNLOAD, "Import from link", "Add a wallpaper from a direct image URL") {
             importFromLinkDialog()
-        })
-        addRow(settingRow(IconKind.GRID, "About", "Nviime Walls v1.26 · HD & 4K wallpapers, shared online", null))
+        }, bottomDp = 6)
+
+        col.addView(settingsSectionLabel("ABOUT"))
+        addRow(settingRow(IconKind.GRID, "About", "Nviime Walls v1.27 · HD & 4K wallpapers, shared online", null))
         box.addView(col)
     }
 

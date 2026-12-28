@@ -12,7 +12,8 @@ import android.view.View
 /** Icon kinds for the app's single drawn icon set. */
 enum class IconKind {
     HOME, GRID, HEART, PLUS, SEARCH, REFRESH, BACK, SHARE, TRASH, DOWNLOAD, CHEVRON_RIGHT,
-    IMAGE, LAYERS, LAYERS_OUTLINE, TOGGLES, SPARKLE, COMPASS, PERSON, INFO, SEND
+    IMAGE, LAYERS, LAYERS_OUTLINE, TOGGLES, SPARKLE, COMPASS, PERSON, INFO, SEND,
+    GITHUB, TELEGRAM, YOUTUBE, TIKTOK
 }
 
 /**
@@ -201,6 +202,10 @@ class IconView(
             IconKind.LAYERS -> drawLayers(canvas)
             IconKind.LAYERS_OUTLINE -> drawLayersOutline(canvas)
             IconKind.TOGGLES -> drawToggles(canvas)
+            IconKind.GITHUB -> drawGithub(canvas)
+            IconKind.TELEGRAM -> drawTelegram(canvas)
+            IconKind.YOUTUBE -> drawYoutube(canvas)
+            IconKind.TIKTOK -> drawTiktok(canvas)
             IconKind.CHEVRON_RIGHT -> {
                 val chevron = Path().apply {
                     moveTo(9.2f, 5.4f)
@@ -211,6 +216,79 @@ class IconView(
             }
         }
         canvas.restore()
+    }
+
+    /** GitHub mark, simplified to the set's line style: round head,
+     *  two cat ears, eyes, and the little tail curl at the bottom. */
+    private fun drawGithub(canvas: Canvas) {
+        val head = Path().apply {
+            moveTo(6.2f, 5.4f)
+            lineTo(5.4f, 9.2f)
+            cubicTo(4.5f, 10.6f, 4.2f, 12.2f, 4.6f, 13.8f)
+            cubicTo(5.1f, 16.2f, 7.2f, 17.8f, 9.6f, 18.4f)
+            lineTo(9.6f, 20.2f)
+            cubicTo(9.6f, 20.8f, 10.2f, 21f, 10.7f, 20.6f)
+            cubicTo(11.4f, 20f, 12.6f, 20f, 13.3f, 20.6f)
+            cubicTo(13.8f, 21f, 14.4f, 20.8f, 14.4f, 20.2f)
+            lineTo(14.4f, 18.4f)
+            cubicTo(16.8f, 17.8f, 18.9f, 16.2f, 19.4f, 13.8f)
+            cubicTo(19.8f, 12.2f, 19.5f, 10.6f, 18.6f, 9.2f)
+            lineTo(17.8f, 5.4f)
+            cubicTo(15.9f, 6f, 14.2f, 6.8f, 12f, 6.8f)
+            cubicTo(9.8f, 6.8f, 8.1f, 6f, 6.2f, 5.4f)
+            close()
+        }
+        canvas.drawPath(head, strokePaint)
+        canvas.drawCircle(9.3f, 12.6f, 1.05f, fillPaint)
+        canvas.drawCircle(14.7f, 12.6f, 1.05f, fillPaint)
+        val smile = Path().apply {
+            arcTo(RectF(9.8f, 13.4f, 14.2f, 17f), 30f, 120f)
+        }
+        canvas.drawPath(smile, strokePaint)
+    }
+
+    /** Telegram: paper plane inside a circle. */
+    private fun drawTelegram(canvas: Canvas) {
+        canvas.drawCircle(12f, 12f, 8.6f, strokePaint)
+        val plane = Path().apply {
+            moveTo(17.4f, 7f)
+            lineTo(7.2f, 11f)
+            lineTo(10.4f, 12.4f)
+            lineTo(11.6f, 16.4f)
+            lineTo(13.8f, 13.8f)
+            lineTo(16.2f, 15.6f)
+            close()
+        }
+        canvas.drawPath(plane, fillPaint)
+    }
+
+    /** YouTube: rounded screen with a filled play triangle. */
+    private fun drawYoutube(canvas: Canvas) {
+        canvas.drawRoundRect(RectF(3.4f, 6.2f, 20.6f, 17.8f), 4.2f, 4.2f, strokePaint)
+        val play = Path().apply {
+            moveTo(10.2f, 9.4f)
+            lineTo(15.6f, 12f)
+            lineTo(10.2f, 14.6f)
+            close()
+        }
+        canvas.drawPath(play, fillPaint)
+    }
+
+    /** TikTok: musical note with the flag curling at the top. */
+    private fun drawTiktok(canvas: Canvas) {
+        val stem = Path().apply {
+            moveTo(15.2f, 4.2f)
+            lineTo(15.2f, 15.6f)
+            cubicTo(15.2f, 18f, 13.4f, 19.8f, 11f, 19.8f)
+            cubicTo(8.6f, 19.8f, 6.8f, 18f, 6.8f, 15.8f)
+            cubicTo(6.8f, 13.4f, 8.8f, 11.8f, 11.2f, 12f)
+        }
+        canvas.drawPath(stem, strokePaint)
+        val flag = Path().apply {
+            moveTo(15.2f, 4.2f)
+            cubicTo(15.8f, 6.6f, 17.4f, 8.2f, 19.8f, 8.6f)
+        }
+        canvas.drawPath(flag, strokePaint)
     }
 
     private fun drawSparkle(canvas: Canvas) {
