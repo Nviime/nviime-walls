@@ -1,4 +1,6 @@
-![Nviime Walls](banner.jpg)
+[![Nviime Walls](nviime-walls-github-banner-preview.jpg)](https://github.com/Nviime/nviime-walls/releases/latest)
+
+[**Download the latest APK**](https://github.com/Nviime/nviime-walls/releases/latest) | [Share on Telegram](https://t.me/share/url?url=https%3A%2F%2Fgithub.com%2FNviime%2Fnviime-walls%2Freleases%2Flatest)
 
 # Nviime Walls
 
