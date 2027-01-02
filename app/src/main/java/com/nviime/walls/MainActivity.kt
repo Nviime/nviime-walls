@@ -1158,7 +1158,7 @@ class MainActivity : Activity() {
             style = Paint.Style.FILL
         }
         private var cachedBounds: Rect? = null
-        private var cachedShader: RadialGradient? = null
+        private var cachedShader: Shader? = null
         private var cachedRimShader: LinearGradient? = null
         private var cachedRimPressedShader: LinearGradient? = null
         /** v1.73 preview v28 (his CSS, approved): pressed =
@@ -1215,11 +1215,11 @@ class MainActivity : Activity() {
             // inset shadows instead (drawn after the face).
             // Preview v28 colours: light 74,79,90, dark 3,3,5,
             // pink light 172,78,106. No bold border/halo ring.
-            val lightCol = if (pink) 0xFFAC4E6A.toInt() else 0xFF4A4F5A.toInt()
+            val lightCol = if (pink) 0xFFC46E8A.toInt() else 0xFF585C66.toInt() // v1.78 v34: light halo clearly visible
             val darkCol = 0xFF030305.toInt()
             if (halo && !pressedState && faceDia > 0f) {
-                val offset = faceDia * 0.055f
-                val blur = max(faceDia * 0.09f, 1f)
+                val offset = faceDia * 0.075f
+                val blur = max(faceDia * 0.11f, 1f)
                 // Wide soft pass, then a tighter pass for definition.
                 for (pass in 0..1) {
                     val o = if (pass == 0) offset else offset * 0.5f
@@ -1229,14 +1229,14 @@ class MainActivity : Activity() {
                         BlurMaskFilter(bl, BlurMaskFilter.Blur.NORMAL)
                     // Bottom-right: dark shadow.
                     shadowPaint.color = darkCol
-                    shadowPaint.alpha = if (pass == 0) 205 else 150
+                    shadowPaint.alpha = if (pass == 0) 235 else 180
                     canvas.drawRoundRect(
                         RectF(rect.left + o, rect.top + o, rect.right + o, rect.bottom + o),
                         r, r, shadowPaint
                     )
                     // Top-left: soft light.
                     shadowPaint.color = lightCol
-                    shadowPaint.alpha = if (pass == 0) 150 else 95
+                    shadowPaint.alpha = if (pass == 0) 175 else 120
                     canvas.drawRoundRect(
                         RectF(rect.left - o, rect.top - o, rect.right - o, rect.bottom - o),
                         r, r, shadowPaint
@@ -1246,15 +1246,17 @@ class MainActivity : Activity() {
             }
             if (cachedBounds != b) {
                 cachedBounds = Rect(b)
-                cachedShader = RadialGradient(
-                    rect.centerX(), rect.top + rect.height() * 0.30f,
-                    max(max(rect.width(), rect.height()) * 0.78f, 1f),
+                // v1.78 v34 face sampled from his circled search
+                // button: lighter top (54,57,64) to darker
+                // bottom (32,33,38), pink 158,52,82 -> #84223C.
+                cachedShader = LinearGradient(
+                    rect.left, rect.top, rect.right, rect.bottom,
                     when {
                         white -> intArrayOf(0xFFFFFFFF.toInt(), 0xFFF2F2F2.toInt(), 0xFFD9D9D9.toInt())
                         black -> intArrayOf(0xFF050505.toInt(), 0xFF000000.toInt(), 0xFF000000.toInt())
-                        pink -> intArrayOf(0xFFB83256.toInt(), 0xFF84223C.toInt(), 0xFF5E1629.toInt())
+                        pink -> intArrayOf(0xFF9E3452.toInt(), 0xFF84223C.toInt(), 0xFF84223C.toInt())
                         darker -> intArrayOf(0xFF2B2D32.toInt(), 0xFF1E1F23.toInt(), 0xFF141518.toInt())
-                        else -> intArrayOf(0xFF34363C.toInt(), 0xFF2A2B30.toInt(), 0xFF24252A.toInt())
+                        else -> intArrayOf(0xFF363940.toInt(), 0xFF2A2B30.toInt(), 0xFF202126.toInt())
                     },
                     floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
                 )
@@ -1267,8 +1269,8 @@ class MainActivity : Activity() {
                 val rimCols = when {
                     white -> intArrayOf(0xFFFFFFFF.toInt(), 0xFFC9CCD0.toInt(), 0xFF9AA0A6.toInt())
                     black -> intArrayOf(0xFFA04A64.toInt(), 0xFF6B2A3F.toInt(), 0xFF2A1219.toInt())
-                    pink -> intArrayOf(0xFF9A5A70.toInt(), 0xFF5E2A3C.toInt(), 0xFF2E141D.toInt())
-                    else -> intArrayOf(0xFF6B707A.toInt(), 0xFF43464E.toInt(), 0xFF17181B.toInt())
+                    pink -> intArrayOf(0xFFC46E8A.toInt(), 0xFFB25A76.toInt(), 0xFF9A4A64.toInt())
+                    else -> intArrayOf(0xFF767A83.toInt(), 0xFF686B72.toInt(), 0xFF585B62.toInt())
                 }
                 cachedRimShader = LinearGradient(
                     rect.left, rect.top, rect.right, rect.bottom,
