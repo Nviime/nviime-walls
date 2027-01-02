@@ -165,7 +165,7 @@ class MainActivity : Activity() {
             "new-year.jpg" to "New Year"
         )
         val CATEGORIES = listOf(
-            "Live", "AMOLED", "Blossom", "Anime", "Shonen", "Cars", "Birds", "Cartoons", "Cute",
+            "Live", "AMOLED", "Depth", "Blossom", "Anime", "Shonen", "Cars", "Birds", "Cartoons", "Cute",
             "Nature", "Space", "Architecture", "City", "Abstract", "Other"
         )
         // Staggered card aspect ratios (height / width) for the masonry feel.
@@ -2445,7 +2445,7 @@ class MainActivity : Activity() {
             return outer
         }
         card.addView(label("Category", 15f, pink, bold = true).apply { setPadding(0, 0, 0, dp(8)) })
-        card.addView(chipRow(listOf("Anime","Cars","Nature","Blossom","Cute","Space","Live","AMOLED","Other"),
+        card.addView(chipRow(listOf("Anime","Cars","Nature","Blossom","Cute","Space","Live","AMOLED","Depth","Other"),
             selectedCategory) { if (it.isNotEmpty()) selectedCategory = it })
         card.addView(label("Describe it", 15f, pink, bold = true).apply {
             setPadding(0, dp(18), 0, dp(8))
