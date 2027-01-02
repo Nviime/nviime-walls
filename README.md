@@ -7,7 +7,7 @@
 ![Nviime Walls emblem](logo-emblem.png)
 
 An Android wallpaper app for HD and 4K wallpapers that can be uploaded and
-shared online. Current version: **v1.52** (versionCode 79).
+shared online. Current version: **v1.53** (versionCode 80).
 
 Package: `com.nviime.walls` · minSdk 26 · targetSdk 34 · Kotlin, no AndroidX,
 no Gradle (manual kotlinc pipeline, see below).
