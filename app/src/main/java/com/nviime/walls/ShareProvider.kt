@@ -14,6 +14,8 @@ import java.io.FileNotFoundException
  * Serves wallpaper files for ACTION_SEND sharing.
  * URIs: content://com.nviime.walls.files/files/<name>  (uploads in filesDir/wallpapers)
  *       content://com.nviime.walls.files/cache/<name>  (seed copies in cacheDir/share)
+ *       content://com.nviime.walls.files/updates/<name> (downloaded update APK
+ *                                                          in cacheDir/updates)
  * Not exported; access is granted per-URI via FLAG_GRANT_READ_URI_PERMISSION.
  */
 class ShareProvider : ContentProvider() {
@@ -29,6 +31,7 @@ class ShareProvider : ContentProvider() {
         val dir = when (segments[0]) {
             "files" -> File(ctx.filesDir, "wallpapers")
             "cache" -> File(ctx.cacheDir, "share")
+            "updates" -> File(ctx.cacheDir, "updates")
             else -> throw FileNotFoundException("Bad segment: ${segments[0]}")
         }
         val file = File(dir, name)

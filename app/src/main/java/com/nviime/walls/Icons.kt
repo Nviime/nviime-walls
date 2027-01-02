@@ -13,7 +13,7 @@ import android.view.View
 enum class IconKind {
     HOME, GRID, HEART, PLUS, SEARCH, REFRESH, BACK, SHARE, TRASH, DOWNLOAD, CHEVRON_RIGHT,
     IMAGE, LAYERS, LAYERS_OUTLINE, TOGGLES, SPARKLE, COMPASS, PERSON, INFO, SEND,
-    GITHUB, TELEGRAM, YOUTUBE, TIKTOK, EYE
+    GITHUB, TELEGRAM, YOUTUBE, TIKTOK, INSTAGRAM, X, EYE, CROWN, LIVE, STAR, HEART_ECG
 }
 
 /**
@@ -73,6 +73,7 @@ class IconView(
             IconKind.HOME -> drawHome(canvas)
             IconKind.GRID -> drawGrid(canvas)
             IconKind.HEART -> drawHeart(canvas)
+            IconKind.HEART_ECG -> drawHeartEcg(canvas)
             IconKind.PLUS -> {
                 canvas.drawLine(12f, 5.5f, 12f, 18.5f, strokePaint)
                 canvas.drawLine(5.5f, 12f, 18.5f, 12f, strokePaint)
@@ -159,18 +160,75 @@ class IconView(
                 canvas.drawPath(tray, strokePaint)
             }
             IconKind.SPARKLE -> drawSparkle(canvas)
-            IconKind.COMPASS -> {
-                canvas.drawCircle(12f, 12f, 8.6f, strokePaint)
-                // Outline leaf needle, diagonal like the photo.
-                val needle = Path().apply {
-                    moveTo(16.1f, 7.9f)
-                    lineTo(13.3f, 13.3f)
-                    lineTo(7.9f, 16.1f)
-                    lineTo(10.7f, 10.7f)
+            IconKind.CROWN -> {
+                // Exact traced crown: three peaks, middle tallest,
+                // separate base line under.
+                val crown = Path().apply {
+                    moveTo(4.2f, 8.2f)
+                    lineTo(8.0f, 11.2f)
+                    lineTo(12f, 5.2f)
+                    lineTo(16.0f, 11.2f)
+                    lineTo(19.8f, 8.2f)
+                    lineTo(18.6f, 16.8f)
+                    lineTo(5.4f, 16.8f)
                     close()
                 }
-                canvas.drawPath(needle, strokePaint)
-                canvas.drawCircle(12f, 12f, 0.9f, fillPaint)
+                canvas.drawPath(crown, strokePaint)
+                canvas.drawLine(5.8f, 19.6f, 18.2f, 19.6f, strokePaint)
+            }
+            IconKind.LIVE -> {
+                // Nviime's exact Live icon (2026-12-29 photo): ring of
+                // small dots around a center circle with a dot inside.
+                for (i in 0 until 16) {
+                    val a = Math.toRadians(i * 22.5 - 90.0)
+                    canvas.drawCircle(
+                        12f + (kotlin.math.cos(a) * 8.6f).toFloat(),
+                        12f + (kotlin.math.sin(a) * 8.6f).toFloat(),
+                        0.95f, fillPaint
+                    )
+                }
+                val prevStroke = strokePaint.strokeWidth
+                strokePaint.strokeWidth = 2.1f
+                canvas.drawCircle(12f, 12f, 3.5f, strokePaint)
+                strokePaint.strokeWidth = prevStroke
+                canvas.drawCircle(12f, 12f, 1.15f, fillPaint)
+            }
+            IconKind.COMPASS -> {
+                // Nviime's chosen Sections icon: 3 rounded squares + plus.
+                listOf(
+                    RectF(4.6f, 4.6f, 10.6f, 10.6f),
+                    RectF(13.4f, 4.6f, 19.4f, 10.6f),
+                    RectF(4.6f, 13.4f, 10.6f, 19.4f)
+                ).forEach { canvas.drawRoundRect(it, 1.6f, 1.6f, strokePaint) }
+                canvas.drawLine(16.4f, 13.8f, 16.4f, 19.0f, strokePaint)
+                canvas.drawLine(13.8f, 16.4f, 19.0f, 16.4f, strokePaint)
+            }
+            IconKind.STAR -> {
+                // Nviime's exact star icon (2026-12-29 photo): thin
+                // outline 5-point star, rounded points, 5 small dashes
+                // around it (NW/NE diagonal, W/E horizontal, S vertical).
+                val star = Path().apply {
+                    moveTo(12f, 5.0f)
+                    lineTo(13.7f, 9.6f)
+                    lineTo(18.7f, 9.9f)
+                    lineTo(14.8f, 12.9f)
+                    lineTo(16.1f, 17.9f)
+                    lineTo(12f, 15.0f)
+                    lineTo(7.9f, 17.9f)
+                    lineTo(9.2f, 12.9f)
+                    lineTo(5.3f, 9.9f)
+                    lineTo(10.3f, 9.6f)
+                    close()
+                }
+                canvas.drawPath(star, strokePaint)
+                val prevStroke = strokePaint.strokeWidth
+                strokePaint.strokeWidth = 1.5f
+                canvas.drawLine(5.2f, 5.8f, 6.3f, 7.1f, strokePaint)
+                canvas.drawLine(18.8f, 5.8f, 17.7f, 7.1f, strokePaint)
+                canvas.drawLine(2.9f, 13.8f, 4.5f, 13.4f, strokePaint)
+                canvas.drawLine(21.1f, 13.8f, 19.5f, 13.4f, strokePaint)
+                canvas.drawLine(12f, 19.6f, 12f, 21.2f, strokePaint)
+                strokePaint.strokeWidth = prevStroke
             }
             IconKind.PERSON -> {
                 canvas.drawCircle(12f, 8.2f, 3.7f, strokePaint)
@@ -206,6 +264,8 @@ class IconView(
             IconKind.TELEGRAM -> drawTelegram(canvas)
             IconKind.YOUTUBE -> drawYoutube(canvas)
             IconKind.TIKTOK -> drawTiktok(canvas)
+            IconKind.INSTAGRAM -> drawInstagram(canvas)
+            IconKind.X -> drawX(canvas)
             IconKind.EYE -> {
                 // Almond eye outline + iris, same rounded stroke style.
                 val eye = Path().apply {
@@ -305,6 +365,20 @@ class IconView(
         canvas.drawPath(flag, strokePaint)
     }
 
+    /** Instagram: rounded square, lens circle, viewfinder dot —
+     *  same rounded line style/size as the other social icons. */
+    private fun drawInstagram(canvas: Canvas) {
+        canvas.drawRoundRect(RectF(3.8f, 3.8f, 20.2f, 20.2f), 5f, 5f, strokePaint)
+        canvas.drawCircle(12f, 12f, 4.1f, strokePaint)
+        canvas.drawCircle(17.3f, 6.7f, 1.15f, fillPaint)
+    }
+
+    /** X: two crossing strokes, same weight/caps as the set. */
+    private fun drawX(canvas: Canvas) {
+        canvas.drawLine(5.4f, 4.8f, 18.6f, 19.2f, strokePaint)
+        canvas.drawLine(18.6f, 4.8f, 5.4f, 19.2f, strokePaint)
+    }
+
     private fun drawSparkle(canvas: Canvas) {
         fun star(cx: Float, cy: Float, r: Float): Path = Path().apply {
             moveTo(cx, cy - r)
@@ -319,30 +393,27 @@ class IconView(
     }
 
     private fun drawHome(canvas: Canvas) {
-        // Exactly the circled reference icon (v1.13): one rounded
-        // house/pentagon outline — soft rounded point at top, rounded
-        // shoulders sloping to vertical-ish sides, rounded bottom
-        // corners, small smile arc inside near the bottom. No door,
-        // no chimney, no eaves notch, no base line.
+        // Nviime's exact icon (2026-12-29 photo): wider-than-tall
+        // rounded pentagon, soft rounded peak, sloping shoulders into
+        // rounded side corners, near-vertical sides, rounded bottom
+        // corners, flat bottom, long horizontal dash low inside.
         val house = Path().apply {
-            moveTo(12f, 3.7f)
-            // Right shoulder: rounded apex sloping down to the side.
-            cubicTo(13.6f, 4.9f, 17.2f, 8.0f, 19.3f, 10.1f)
-            quadTo(19.8f, 10.7f, 19.8f, 11.6f)
-            lineTo(19.8f, 17.9f)
-            quadTo(19.8f, 20.1f, 17.6f, 20.1f)
-            lineTo(6.4f, 20.1f)
-            quadTo(4.2f, 20.1f, 4.2f, 17.9f)
-            lineTo(4.2f, 11.6f)
-            quadTo(4.2f, 10.7f, 4.7f, 10.1f)
-            cubicTo(6.8f, 8.0f, 10.4f, 4.9f, 12f, 3.7f)
+            moveTo(12f, 4.9f)
+            quadTo(12.9f, 4.9f, 14.2f, 5.9f)
+            lineTo(19.4f, 9.7f)
+            quadTo(20.8f, 10.7f, 20.8f, 12.4f)
+            lineTo(20.8f, 16.6f)
+            quadTo(20.8f, 19.4f, 18.0f, 19.4f)
+            lineTo(6.0f, 19.4f)
+            quadTo(3.2f, 19.4f, 3.2f, 16.6f)
+            lineTo(3.2f, 12.4f)
+            quadTo(3.2f, 10.7f, 4.6f, 9.7f)
+            lineTo(9.8f, 5.9f)
+            quadTo(11.1f, 4.9f, 12f, 4.9f)
             close()
         }
         canvas.drawPath(house, strokePaint)
-        val smile = Path().apply {
-            arcTo(RectF(9.5f, 13.7f, 14.5f, 18.5f), 28f, 124f)
-        }
-        canvas.drawPath(smile, strokePaint)
+        canvas.drawLine(8.4f, 16.0f, 15.6f, 16.0f, strokePaint)
     }
 
     private fun drawGrid(canvas: Canvas) {
@@ -441,6 +512,49 @@ class IconView(
         canvas.drawRoundRect(RectF(3.8f, 13.4f, 20.2f, 19.4f), 3f, 3f, fillPaint)
         canvas.drawCircle(6.8f, 16.4f, 1.9f, clearPaint)
         canvas.restoreToCount(layer)
+    }
+
+    /** Nviime's exact Favorites dock icon (2026-12-29 photo): heart
+     *  outline with an ECG pulse line across the middle (flat, tall
+     *  peak, deep valley, smaller peak, flat) and two lower arcs
+     *  echoing the heart's bottom edges outside it. Dock only;
+     *  card/detail hearts stay the plain heart. Stroke slightly
+     *  thinner than the set so the pulse stays clean at dock size. */
+    private fun drawHeartEcg(canvas: Canvas) {
+        val prevStroke = strokePaint.strokeWidth
+        strokePaint.strokeWidth = 1.5f
+        val heart = Path().apply {
+            moveTo(12f, 20.0f)
+            cubicTo(6.0f, 16.6f, 3.4f, 13.4f, 3.4f, 9.9f)
+            cubicTo(3.4f, 7.0f, 5.4f, 5.0f, 8.0f, 5.0f)
+            cubicTo(9.7f, 5.0f, 11.2f, 5.9f, 12f, 7.2f)
+            cubicTo(12.8f, 5.9f, 14.3f, 5.0f, 16.0f, 5.0f)
+            cubicTo(18.6f, 5.0f, 20.6f, 7.0f, 20.6f, 9.9f)
+            cubicTo(20.6f, 13.4f, 18.0f, 16.6f, 12f, 20.0f)
+            close()
+        }
+        canvas.drawPath(heart, strokePaint)
+        val ecg = Path().apply {
+            moveTo(4.3f, 12.8f)
+            lineTo(8.0f, 12.8f)
+            lineTo(9.9f, 7.9f)
+            lineTo(11.4f, 16.4f)
+            lineTo(13.5f, 10.0f)
+            lineTo(14.6f, 12.8f)
+            lineTo(17.6f, 12.8f)
+        }
+        canvas.drawPath(ecg, strokePaint)
+        val arcLeft = Path().apply {
+            moveTo(2.9f, 14.1f)
+            cubicTo(4.6f, 17.0f, 7.2f, 19.3f, 10.3f, 20.6f)
+        }
+        canvas.drawPath(arcLeft, strokePaint)
+        val arcRight = Path().apply {
+            moveTo(21.1f, 14.1f)
+            cubicTo(19.4f, 17.0f, 16.8f, 19.3f, 13.7f, 20.6f)
+        }
+        canvas.drawPath(arcRight, strokePaint)
+        strokePaint.strokeWidth = prevStroke
     }
 
     private fun drawHeart(canvas: Canvas) {

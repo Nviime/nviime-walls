@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -35,9 +36,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.Editable
 import android.text.TextUtils
+import android.os.Handler
+import android.os.Looper
 import android.text.TextWatcher
+import android.util.LruCache
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -66,12 +71,41 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import kotlin.math.max
+
+/**
+ * v1.63 preview v15: clean rim only on wide surfaces — no arc,
+ * no sheen line across panels/cards/dock ("Bunch of lines").
+ * No light/dark shadows, no halo, no bold border (his correction:
+ * "I dont want shadow around my icons"). Used by panels/cards/
+ * fields/badges/dock pill.
+ */
+private fun drawNeumorphicEdge(
+    canvas: Canvas, rect: RectF, radius: Float, density: Float
+) {
+    if (rect.width() <= 0f || rect.height() <= 0f) return
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    paint.color = 0xFF7D8189.toInt(); paint.alpha = 160
+    paint.strokeWidth = density * 1f
+    val bi = paint.strokeWidth / 2f + density * 0.4f
+    canvas.drawRoundRect(
+        RectF(rect.left + bi, rect.top + bi, rect.right - bi, rect.bottom - bi),
+        max(radius - bi, 0f), max(radius - bi, 0f), paint
+    )
+    // v1.64 v16: NO arc/line anywhere — wide surfaces and icon
+    // circles/pills alike get a clean rim only ("I don't want
+    // lines on my circles").
+}
 
 class MainActivity : Activity() {
 
@@ -86,15 +120,21 @@ class MainActivity : Activity() {
         val remoteUrl: String? = null,
         val remoteId: String? = null,
         val category: String = "Other",
-        val isLive: Boolean = false
+        val isLive: Boolean = false,
+        val views: Long = 0,
+        val downloads: Long = 0
     ) {
         val key: String get() = seedAsset ?: remoteUrl ?: (file?.absolutePath ?: title)
         /** Stable id for favorites: online id / local filename / seed asset name. */
         val favId: String get() = remoteId ?: file?.name ?: seedAsset ?: title
         val isSeed: Boolean get() = seedAsset != null
         val isRemote: Boolean get() = remoteUrl != null
+        val isAmoled: Boolean get() = category == "AMOLED"
         val badge: String
             get() = when {
+                // v1.67 v20: real 8K only (3456x7680-class files);
+                // existing 1728x3840 walls stay 4K, no fake badges.
+                max(width, height) >= 7000 -> "8K"
                 max(width, height) >= 3840 -> "4K"
                 max(width, height) >= 1920 -> "HD"
                 else -> "SD"
@@ -103,20 +143,21 @@ class MainActivity : Activity() {
 
 
     companion object {
-        private const val BG = 0xFF0A3532.toInt()
-        private const val PLUM = 0xFF0E4540.toInt()
-        private const val CARD = 0xFF10403B.toInt()
-        private const val GLASS = 0xCC0E3A36.toInt()
+        private const val BG = 0xFF1C1D1F.toInt() // v1.62: dark background like his photo
+        private const val PLUM = 0xFF5E1629.toInt()
+        private const val CARD = 0xFF26282B.toInt()
+        private const val GLASS = 0xCC222426.toInt()
         private const val ACCENT = 0xFF84223C.toInt()
-        private const val ACCENT_LIGHT = 0xFF7FE7DC.toInt()
+        private const val ACCENT_LIGHT = 0xFFE8EAEC.toInt()
         private const val HEART_PINK = 0xFFE5497A.toInt()
         private const val HEART_RED = 0xFFFF2E3E.toInt()
-        private const val CYAN = 0xFF19E3E0.toInt()
-        private const val INK = 0xFF10302C.toInt()
-        private const val TEXT = 0xFFF4FAF8.toInt()
-        private const val MUTED = 0xFFA9CFC8.toInt()
+        private const val CYAN = 0xFFE8EAEC.toInt()
+        private const val INK = 0xFF1C1D1F.toInt()
+        private const val TEXT = 0xFFFFFFFF.toInt()
+        private const val MUTED = 0xFFB9BDC4.toInt() // grey, readable on dark bg + charcoal
         private const val GREEN = 0xFF4ADE80.toInt()
         private const val REQ_PICK = 1001
+        private val SEARCH_TOKEN = Any()
         private val SEEDS = listOf(
             "christmas-eve.jpg" to "Christmas Eve",
             "christmas-day.jpg" to "Christmas Day",
@@ -124,14 +165,51 @@ class MainActivity : Activity() {
             "new-year.jpg" to "New Year"
         )
         val CATEGORIES = listOf(
-            "Live", "Blossom", "Anime", "Cars", "Birds", "Cartoons", "Cute",
+            "Live", "AMOLED", "Blossom", "Anime", "Shonen", "Cars", "Birds", "Cartoons", "Cute",
             "Nature", "Space", "Architecture", "City", "Abstract", "Other"
         )
         // Staggered card aspect ratios (height / width) for the masonry feel.
         private val RATIOS = floatArrayOf(1.5f, 1.12f, 1.68f, 1.28f, 1.42f, 1.05f, 1.6f, 1.22f)
     }
 
-    private val thumbCache = ConcurrentHashMap<String, Bitmap>()
+    // v1.48 perf: bounded LRU (was unbounded map holding every decoded
+    // thumb forever -> OOM/GC thrash with 185 wallpapers).
+    private val thumbCache = object : LruCache<String, Bitmap>(48 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            max(1, value.byteCount / 1024)
+    }
+    // v1.48 perf: bounded download/decode pool (was one raw Thread per
+    // card -> 185 concurrent full-size downloads + decodes = ANR).
+    private val thumbExecutor = Executors.newFixedThreadPool(4)
+    private data class ThumbRequest(
+        val item: WallpaperItem, val imageView: ImageView,
+        val maxDim: Int, val key: String, val blurView: View?
+    )
+    private val pendingThumbs = ArrayList<ThumbRequest>()
+    private val inFlightThumbs = ConcurrentHashMap<String, MutableList<ThumbRequest>>()
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var lastThumbCheckMs = 0L
+    private var lastDockBlurMs = 0L
+    private var feedSignature = ""
+    // Chunked masonry state (v1.48): append as the user scrolls.
+    private var masonryPending: List<WallpaperItem> = emptyList()
+    private var masonryIndex = 0
+    private var masonryLeft: LinearLayout? = null
+    private var masonryRight: LinearLayout? = null
+    private var masonryColW = 0
+    private var masonryLeftH = 0
+    private var masonryRightH = 0
+    // Deferred home sections (v1.48): inflate near viewport only.
+    private val deferredSections = ArrayList<Pair<View, () -> Unit>>()
+    // v1.53 crash fix: building a deferred section calls
+    // checkPendingThumbs(force=true), which re-enters
+    // checkDeferredSections(). Without a guard the inner call
+    // modified deferredSections while the outer iterator was
+    // live -> ConcurrentModificationException (Sections dock tap
+    // smooth-scrolls down, several placeholders become ready at
+    // once, app crashed to launcher in his 2026-12-30 video).
+    private var checkingDeferredSections = false
+    private val downloadLocks = ConcurrentHashMap<String, Any>()
     private var items: List<WallpaperItem> = emptyList()
     private var onlineItems: List<WallpaperItem> = emptyList()
     private var onlineLoading = true
@@ -147,6 +225,8 @@ class MainActivity : Activity() {
     private var searchVisible = false
     /** null = sections home, "Favorites", or one of CATEGORIES. */
     private var selectedCategory: String? = null
+    /** v1.68 v21 quality filter: null, HD, 4K, 8K Ultra HD. AMOLED is a section only (no duplicate chip). */
+    private var qualityFilter: String? = null
     private val favorites = HashSet<String>()
 
     // Live gallery skeleton refs (null/stale while previewing).
@@ -154,6 +234,7 @@ class MainActivity : Activity() {
     private var statusDot: View? = null
     private var statusProgress: ProgressBar? = null
     private var chipsRow: LinearLayout? = null
+    private var qualityRow: LinearLayout? = null
     private var tabsRow: LinearLayout? = null
     private var searchRowRef: View? = null
     private var searchField: EditText? = null
@@ -161,13 +242,50 @@ class MainActivity : Activity() {
     private var gridBox: LinearLayout? = null
     private var navHomeBox: FrameLayout? = null
     private var navSectionsBox: FrameLayout? = null
+    private var navLiveBox: FrameLayout? = null
     private var navFavBox: FrameLayout? = null
     private var navSettingsBox: FrameLayout? = null
     private var navDock: FrameLayout? = null
+    private var requestFab: View? = null
+    private data class NavItem(val box: FrameLayout, val icon: IconView, val text: TextView)
+    private var navItems: List<NavItem> = emptyList()
+    private var navCirclePx = 0
+    private var navReservePx = 0
+    private var navExpandedPx = 0
+    private var navSelectedIndex = -1
+    private var navAnimator: ValueAnimator? = null
+    // v1.52 dock shrink on scroll (preview approved): scrolling down
+    // shrinks dock to selected circle bottom-left + hides Request;
+    // scrolling up / top / tapping collapsed circle expands it.
+    private var navRow: LinearLayout? = null
+    private var dockFullW = 0
+    private var dockFullH = 0
+    private var dockPadPx = 0
+    private var dockGapPx = 0
+    private var dockCollapsed = false
+    private var dockCollapseF = 0f
+    private var dockCollapseAnimator: ValueAnimator? = null
+    private var lastScrollY = 0
+    private var scrollAccum = 0
+    private var userTouchScrollUntil = 0L
     private var navPill: FrameLayout? = null
     private var navIndex = -1
     private var pillAnimator: ValueAnimator? = null
     private var settingsOpen = false
+    /** Owner-only Requests view inside Settings (v1.51). */
+    private var requestsOpen = false
+    private var wallpaperRequests: List<Backend.WallpaperRequest>? = null
+    private var requestsLoading = false
+    private var requestsError: String? = null
+    /** Owner-only App stats view inside Settings (v1.74). */
+    private var appStatsOpen = false
+    private var appStats: Backend.AppStats? = null
+    private var appStatsLoading = false
+    private var appStatsError: String? = null
+    /** In-app updates: auto-check once per session, never nag twice. */
+    private var updateCheckedThisSession = false
+    private var updateDialogShowing = false
+    private var updateDownloading = false
     /** True while browsing sections (image dock item stays selected on sections home). */
     private var dockBrowse = false
     private var scrollRef: ScrollView? = null
@@ -199,9 +317,17 @@ class MainActivity : Activity() {
     private fun normalizeCategory(c: String?): String =
         CATEGORIES.firstOrNull { it.equals(c?.trim(), ignoreCase = true) } ?: "Other"
 
+    private fun qualityMatches(item: WallpaperItem): Boolean = when (qualityFilter) {
+        null -> true
+        "8K Ultra HD" -> item.badge == "8K"
+        "4K" -> item.badge == "4K" || item.badge == "8K"
+        "HD" -> item.badge != "SD"
+        else -> true
+    }
+
     /** Items for grid pages (search results, a category section, favorites). */
     private fun gridItems(): List<WallpaperItem> {
-        var list = displayItems()
+        var list = displayItems().filter { qualityMatches(it) }
         val q = searchQuery.trim().lowercase(Locale.US)
         list = when {
             q.isNotEmpty() -> list.filter { it.title.lowercase(Locale.US).contains(q) }
@@ -213,10 +339,19 @@ class MainActivity : Activity() {
     }
 
     private fun openCategory(category: String?) {
+        val wasSettings = settingsOpen
         homeTab = "All"
         settingsOpen = false
+        requestsOpen = false
+        appStatsOpen = false
         dockBrowse = category != null && category != "Favorites"
         selectedCategory = category
+        if (wasSettings) {
+            // Settings has no home header; rebuild to restore it.
+            buildGallery()
+            scrollRef?.post { scrollRef?.smoothScrollTo(0, 0) }
+            return
+        }
         renderChips()
         updateNavSelection()
         renderContent()
@@ -225,12 +360,15 @@ class MainActivity : Activity() {
 
     private fun goHome(scrollToSections: Boolean) {
         val wasSearching = searchQuery.isNotBlank()
+        val wasSettings = settingsOpen
         searchQuery = ""
         homeTab = "All"
         settingsOpen = false
+        requestsOpen = false
+        appStatsOpen = false
         dockBrowse = scrollToSections
         selectedCategory = null
-        if (wasSearching) {
+        if (wasSearching || wasSettings) {
             buildGallery()
         } else {
             renderChips()
@@ -339,9 +477,15 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         loadFavorites()
+        pingAppStats()
         refresh()
         // After content exists; hardened so it can never crash launch.
         applyEdgeToEdge(immersive = false)
+        // In-app update alert: quiet check shortly after launch.
+        try {
+            window?.decorView?.postDelayed({ checkForUpdates(manual = false) }, 1500)
+        } catch (t: Throwable) {
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -357,6 +501,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         stopPreviewPlayer()
+        thumbExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -366,6 +511,10 @@ class MainActivity : Activity() {
         } else if (previewing) {
             previewing = false
             buildGallery()
+        } else if (appStatsOpen) {
+            closeAppStats()
+        } else if (requestsOpen) {
+            closeRequests()
         } else if (settingsOpen || selectedCategory != null || searchQuery.isNotBlank()) {
             goHome(scrollToSections = false)
         } else {
@@ -514,10 +663,20 @@ class MainActivity : Activity() {
                         remoteUrl = r.url,
                         remoteId = r.id,
                         category = normalizeCategory(r.category),
-                        isLive = r.type == "video" || r.category.equals("Live", true)
+                        isLive = r.type == "video" || r.category.equals("Live", true),
+                        views = r.views,
+                        downloads = r.downloads
                     )
                 }
                 onlineOk = true
+                val sig = feed.size.toString() + ":" +
+                    (feed.firstOrNull()?.id ?: "") + ":" + (feed.lastOrNull()?.id ?: "")
+                if (sig == feedSignature) {
+                    onlineLoading = false
+                    runOnUiThread { if (!previewing) updateStatus() }
+                    return@Thread
+                }
+                feedSignature = sig
             } catch (e: Exception) {
                 onlineOk = false
             }
@@ -533,12 +692,73 @@ class MainActivity : Activity() {
 
     // ---------- image helpers ----------
 
-    /** Downloads a remote wallpaper once into cache; returns the cached file. */
+    /** True when a cached image file is complete (not a truncated download).
+     *  A partial progressive JPEG still "decodes" but renders pink/green
+     *  stripes below the received scans (Tokyo Crossing Neon, v1.33), so
+     *  completeness is checked by exact size + end marker, never assumed. */
+    private fun isCompleteImage(f: File, expectedSize: Long): Boolean {
+        if (!f.isFile || f.length() == 0L) return false
+        if (expectedSize > 0 && f.length() != expectedSize) return false
+        return try {
+            RandomAccessFile(f, "r").use { raf ->
+                val head = ByteArray(12)
+                raf.readFully(head)
+                when {
+                    // JPEG: must end with EOI marker FF D9
+                    head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte() -> {
+                        raf.seek(f.length() - 2)
+                        raf.read() == 0xFF && raf.read() == 0xD9
+                    }
+                    // PNG: must end with IEND chunk
+                    head[0] == 0x89.toByte() && head[1] == 0x50.toByte() -> {
+                        val tail = ByteArray(12)
+                        raf.seek(f.length() - 12); raf.readFully(tail)
+                        String(tail, 4, 4, Charsets.US_ASCII) == "IEND"
+                    }
+                    // WebP: RIFF chunk size must match file length
+                    String(head, 0, 4, Charsets.US_ASCII) == "RIFF" -> {
+                        val riffSize = (head[4].toInt() and 0xFF) or
+                            ((head[5].toInt() and 0xFF) shl 8) or
+                            ((head[6].toInt() and 0xFF) shl 16) or
+                            ((head[7].toInt() and 0xFF) shl 24)
+                        riffSize.toLong() + 8 == f.length()
+                    }
+                    else -> true // unknown format: size check above is the guard
+                }
+            }
+        } catch (e: Exception) { false }
+    }
+
+    /** Downloads a remote wallpaper once into cache; returns the cached file.
+     *  Per-item lock: home grid + section rows request the same wallpaper on
+     *  parallel threads, and racing writers on one temp file truncated the
+     *  largest download, which then stayed corrupt in cache forever. */
     private fun ensureRemoteFile(item: WallpaperItem): File {
         val dir = File(cacheDir, "online").apply { mkdirs() }
         val safeId = (item.remoteId ?: item.title).replace(Regex("[^A-Za-z0-9_-]"), "_")
         val dest = File(dir, "$safeId." + if (item.isLive) "mp4" else "img")
-        if (dest.isFile && dest.length() > 0) return dest
+        val lock = downloadLocks.getOrPut(safeId) { Any() }
+        synchronized(lock) {
+            if (dest.isFile && dest.length() > 0) {
+                val ok = if (item.isLive) (item.size <= 0 || dest.length() == item.size)
+                         else isCompleteImage(dest, item.size)
+                if (ok) return dest
+                dest.delete() // corrupt/truncated cache: heal by re-downloading
+            }
+            var lastError: Exception? = null
+            for (attempt in 1..2) {
+                try {
+                    downloadRemote(item, dir, safeId, dest)
+                    return dest
+                } catch (e: Exception) {
+                    lastError = e
+                }
+            }
+            throw lastError ?: IllegalStateException("Download failed")
+        }
+    }
+
+    private fun downloadRemote(item: WallpaperItem, dir: File, safeId: String, dest: File) {
         var current = item.remoteUrl ?: throw IllegalStateException("No online URL")
         var redirects = 0
         while (true) {
@@ -561,15 +781,25 @@ class MainActivity : Activity() {
                 conn.disconnect()
                 throw IllegalStateException("Download failed: HTTP $code")
             }
-            val tmp = File(dir, "$safeId.tmp")
-            conn.inputStream.use { inp -> tmp.outputStream().use { inp.copyTo(it) } }
-            conn.disconnect()
-            if (tmp.length() == 0L) {
-                tmp.delete()
-                throw IllegalStateException("Downloaded file was empty")
+            val expected = conn.contentLengthLong
+            val tmp = File(dir, "$safeId.${Thread.currentThread().id}.tmp")
+            try {
+                conn.inputStream.use { inp -> tmp.outputStream().use { inp.copyTo(it) } }
+            } finally {
+                conn.disconnect()
             }
-            tmp.renameTo(dest)
-            return dest
+            val complete = tmp.length() > 0 &&
+                (expected <= 0 || tmp.length() == expected) &&
+                (item.size <= 0 || tmp.length() == item.size) &&
+                (item.isLive || isCompleteImage(tmp, item.size))
+            if (!complete) {
+                tmp.delete()
+                throw IllegalStateException("Incomplete download")
+            }
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true); tmp.delete()
+            }
+            return
         }
     }
 
@@ -601,34 +831,159 @@ class MainActivity : Activity() {
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         var sample = 1
         while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxDim) sample *= 2
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        return openStream(item).use { BitmapFactory.decodeStream(it, null, opts) }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample // power of two, from bounds above
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inMutable = false
+        }
+        var bmp = openStream(item).use { BitmapFactory.decodeStream(it, null, opts) }
+        // v1.48: power-of-two sampling overshoots (3840/4=960 for a
+        // 600px thumb); scale to the exact cap and recycle the big one.
+        if (bmp != null && max(bmp.width, bmp.height) > maxDim) {
+            val scale = maxDim.toFloat() / max(bmp.width, bmp.height)
+            val scaled = Bitmap.createScaledBitmap(
+                bmp, (bmp.width * scale).toInt().coerceAtLeast(1),
+                (bmp.height * scale).toInt().coerceAtLeast(1), true
+            )
+            if (scaled !== bmp) { bmp.recycle(); bmp = scaled }
+        }
+        if (bmp == null && item.isRemote) {
+            // Undecodable cache: drop it so the next request re-downloads clean.
+            try {
+                val safeId = (item.remoteId ?: item.title).replace(Regex("[^A-Za-z0-9_-]"), "_")
+                File(File(cacheDir, "online"), "$safeId.img").delete()
+            } catch (e: Exception) {}
+        }
+        return bmp
     }
 
-    private fun loadThumb(item: WallpaperItem, imageView: ImageView, maxDim: Int) {
+    /**
+     * v1.48 perf rewrite. Before: every card (all ~185 on home, most
+     * far off-screen) spawned its own Thread downloading the full
+     * 2-4MB original and decoding it, and each completion invalidated
+     * EVERY blur view. Now: thumbs load only when their card is within
+     * one screen of the viewport, through a 4-thread pool, deduped by
+     * key, into a bounded LRU; completion invalidates only its own
+     * heart blur. Detail image passes immediate=true.
+     */
+    private fun loadThumb(
+        item: WallpaperItem, imageView: ImageView, maxDim: Int,
+        blurView: View? = null, immediate: Boolean = false
+    ) {
         val key = item.key + "@" + maxDim
         imageView.tag = key
-        thumbCache[key]?.let {
+        thumbCache.get(key)?.let {
             imageView.setImageBitmap(it)
             return
         }
         imageView.setImageBitmap(null)
-        Thread {
-            try {
-                val bmp = decodeSampled(item, maxDim)
-                if (bmp != null) {
-                    thumbCache[key] = bmp
-                    runOnUiThread {
-                        if (imageView.tag == key) {
-                            imageView.setImageBitmap(bmp)
-                            invalidateBlurViews()
+        val req = ThumbRequest(item, imageView, maxDim, key, blurView)
+        if (immediate) startThumbLoad(req) else {
+            synchronized(pendingThumbs) { pendingThumbs.add(req) }
+            imageView.post { checkPendingThumbs(force = true) }
+        }
+    }
+
+    private fun checkPendingThumbs(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastThumbCheckMs < 80) return
+        lastThumbCheckMs = now
+        val dm = resources.displayMetrics
+        val marginY = dm.heightPixels
+        val marginX = dm.widthPixels
+        val ready = ArrayList<ThumbRequest>()
+        synchronized(pendingThumbs) {
+            val it = pendingThumbs.iterator()
+            while (it.hasNext()) {
+                val req = it.next()
+                val iv = req.imageView
+                if (iv.tag != req.key) { it.remove(); continue }
+                if (!iv.isAttachedToWindow) {
+                    // Detached for good (screen rebuilt): parent chain
+                    // no longer reaches the window. Not-yet-attached
+                    // views still get their post() check later.
+                    if (iv.parent == null) it.remove()
+                    continue
+                }
+                if (iv.width == 0) continue
+                val loc = IntArray(2)
+                iv.getLocationOnScreen(loc)
+                val nearY = loc[1] + iv.height > -marginY && loc[1] < dm.heightPixels + marginY
+                val nearX = loc[0] + iv.width > -marginX && loc[0] < dm.widthPixels + marginX
+                if (nearY && nearX) { ready.add(req); it.remove() }
+            }
+        }
+        for (req in ready) startThumbLoad(req)
+        checkDeferredSections()
+        maybeAppendMasonry()
+    }
+
+    private fun startThumbLoad(req: ThumbRequest) {
+        thumbCache.get(req.key)?.let { bmp ->
+            if (req.imageView.tag == req.key) req.imageView.setImageBitmap(bmp)
+            return
+        }
+        val waiters = inFlightThumbs.getOrPut(req.key) {
+            java.util.Collections.synchronizedList(ArrayList<ThumbRequest>())
+        }
+        synchronized(waiters) {
+            val first = waiters.isEmpty()
+            waiters.add(req)
+            if (!first) return
+        }
+        thumbExecutor.execute {
+            val bmp = try { decodeSampled(req.item, req.maxDim) } catch (e: Exception) { null }
+            if (bmp != null) thumbCache.put(req.key, bmp)
+            val done = inFlightThumbs.remove(req.key)
+            if (bmp != null && done != null) {
+                runOnUiThread {
+                    synchronized(done) {
+                        for (w in done) {
+                            if (w.imageView.tag == w.key && w.imageView.isAttachedToWindow) {
+                                w.imageView.setImageBitmap(bmp)
+                                w.blurView?.invalidate()
+                            }
                         }
                     }
                 }
-            } catch (e: Exception) {
-                // Leave placeholder colour.
             }
-        }.start()
+        }
+    }
+
+    private fun checkDeferredSections() {
+        // Reentrancy guard (v1.53): build() below calls
+        // checkPendingThumbs(force=true) -> checkDeferredSections().
+        // The outer loop re-scans after each build, so nested calls
+        // can safely no-op instead of mutating the list mid-iteration.
+        if (checkingDeferredSections) return
+        checkingDeferredSections = true
+        try {
+            val dm = resources.displayMetrics
+            while (true) {
+                // Snapshot scan: never build (which mutates state)
+                // while an iterator over deferredSections is live.
+                var nextBuild: (() -> Unit)? = null
+                val it = deferredSections.iterator()
+                while (it.hasNext()) {
+                    val (placeholder, build) = it.next()
+                    if (!placeholder.isAttachedToWindow) {
+                        if (placeholder.parent == null) it.remove()
+                        continue
+                    }
+                    val loc = IntArray(2)
+                    placeholder.getLocationOnScreen(loc)
+                    if (loc[1] < dm.heightPixels * 2) {
+                        it.remove()
+                        nextBuild = build
+                        break
+                    }
+                }
+                val build = nextBuild ?: break
+                build()
+            }
+        } finally {
+            checkingDeferredSections = false
+        }
     }
 
     private fun formatSize(bytes: Long): String = when {
@@ -642,13 +997,51 @@ class MainActivity : Activity() {
 
     // ---------- UI helpers ----------
 
-    private fun rounded(color: Int, radiusDp: Int, strokeColor: Int? = null): GradientDrawable =
-        GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(radiusDp).toFloat()
-            setColor(color)
-            if (strokeColor != null) setStroke(dp(1), strokeColor)
+    /** v1.61 v13: every rounded() surface (badges, DEV, N-new,
+     *  category pill, HD & 4K, description field, card faces)
+     *  carries the neumorphic edge — light top-left, dark
+     *  bottom-right, tight border — inside its bounds. */
+    private class NeumorphicRoundedDrawable(
+        private val density: Float,
+        private val fillColor: Int,
+        private val radiusDp: Int,
+        private val strokeColor: Int?
+    ) : Drawable() {
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL; color = fillColor
         }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = density
+            if (strokeColor != null) color = strokeColor
+        }
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.width() <= 0 || b.height() <= 0) return
+            val rect = RectF(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat())
+            val r = minOf(radiusDp * density, rect.height() / 2f)
+            canvas.drawRoundRect(rect, r, r, fillPaint)
+            drawNeumorphicEdge(canvas, rect, r, density)
+            if (strokeColor != null) {
+                val i = strokePaint.strokeWidth / 2f
+                canvas.drawRoundRect(
+                    RectF(rect.left + i, rect.top + i, rect.right - i, rect.bottom - i),
+                    max(r - i, 0f), max(r - i, 0f), strokePaint
+                )
+            }
+        }
+        override fun getOutline(outline: Outline) {
+            outline.setRoundRect(bounds, radiusDp * density)
+        }
+        override fun setAlpha(alpha: Int) { fillPaint.alpha = alpha; invalidateSelf() }
+        override fun setColorFilter(cf: android.graphics.ColorFilter?) {
+            fillPaint.colorFilter = cf; invalidateSelf()
+        }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    private fun rounded(color: Int, radiusDp: Int, strokeColor: Int? = null): Drawable =
+        NeumorphicRoundedDrawable(resources.displayMetrics.density, color, radiusDp, strokeColor)
 
     private fun roundedTop(color: Int, radiusDp: Int): GradientDrawable =
         GradientDrawable().apply {
@@ -721,6 +1114,254 @@ class MainActivity : Activity() {
         override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
+    /** v1.55 buttons exactly like Nviime's circled photo: matte
+     *  charcoal radial-gradient face (lighter upper-centre, darker
+     *  edge), thin medium-grey rim. Soft shadow comes from view
+     *  elevation. Pink variant keeps his #84223C. Not the icons —
+     *  the circle/button itself. radiusDp: -1 circle, -2 stadium. */
+    private class CharcoalDrawable(
+        private val density: Float,
+        private val radiusDp: Int,
+        private val pink: Boolean = false,
+        private val rimColor: Int = if (pink) 0xFF9A7E88.toInt() else 0xFF7D8189.toInt(),
+        /** v1.57 bold shadow v9: bold dark border/halo around the
+         *  FULL circle on all sides, like his photo. v1.56 drew it
+         *  with setShadowLayer inside a box exactly the circle's
+         *  size, so it was clipped at the circle's edge and he
+         *  could not see it. Now the halo is drawn INSIDE reserved
+         *  space: bounds = face + 15% of face diameter on every
+         *  side, call sites enlarge the box so the face keeps its
+         *  size. Two passes like preview v9: black alpha 245
+         *  expanded 7.5% blurred 7.5%, then alpha 230 expanded
+         *  4.5% blurred 4.5% (of face diameter), zero offset. */
+        private val halo: Boolean = false,
+        /** Darker face for the dock pill behind the circles, so
+         *  the circles + their shadow read against it (preview v6). */
+        private val darker: Boolean = false,
+        /** White face (slide thumb) with the same bold halo. */
+        private val white: Boolean = false,
+        /** v1.61 v13: neumorphic edge inside the face (dock pill —
+         *  no reserved space around it, face keeps full bounds). */
+        private val edgeShadow: Boolean = false,
+        /** v1.68 v21: true-black face + pink rim (AMOLED section chip), same reserve/size as other chips. */
+        private val black: Boolean = false
+    ) : Drawable() {
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = rimColor
+            strokeWidth = 1f * density
+        }
+        private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private var cachedBounds: Rect? = null
+        private var cachedShader: RadialGradient? = null
+        private var cachedRimShader: LinearGradient? = null
+        private var cachedRimPressedShader: LinearGradient? = null
+        /** v1.73 preview v28 (his CSS, approved): pressed =
+         *  inset shadows, the circle/pill sinks in while tapped
+         *  (CSS :active). State comes from the host view; nested
+         *  circles use duplicateParentState. */
+        private var pressedState = false
+        override fun isStateful(): Boolean = true
+        override fun onStateChange(state: IntArray): Boolean {
+            val p = state.contains(android.R.attr.state_pressed)
+            if (p != pressedState) {
+                pressedState = p
+                invalidateSelf()
+                return true
+            }
+            return false
+        }
+        private fun radius(b: Rect): Float = when (radiusDp) {
+            -1 -> minOf(b.width(), b.height()) / 2f
+            -2 -> b.height() / 2f
+            else -> minOf(radiusDp * density, b.height() / 2f)
+        }
+        /** Face rect: bounds inset by the halo reserve (15% of
+         *  face diameter) when halo is on, else the full bounds. */
+        private fun faceRect(b: Rect): RectF {
+            if (!halo) return RectF(
+                b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat()
+            )
+            val faceDia = minOf(b.width(), b.height()) / 1.3f
+            val reserve = faceDia * 0.15f
+            return RectF(
+                b.left + reserve, b.top + reserve,
+                b.right - reserve, b.bottom - reserve
+            )
+        }
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.width() <= 0 || b.height() <= 0) return
+            val rect = faceRect(b)
+            val faceDia = minOf(rect.width(), rect.height())
+            val r = when (radiusDp) {
+                -1 -> faceDia / 2f
+                -2 -> rect.height() / 2f
+                else -> minOf(radiusDp * density, rect.height() / 2f)
+            }
+            // v1.73 preview v28 (his CSS recipe, approved on a
+            // real screen; replaces v1.70 v24 softer light both
+            // sides): neumorphic AROUND every icon circle/pill —
+            // soft LIGHT top-left, DARK shadow bottom-right
+            // (CSS: -8px -8px 16px light, 8px 8px 16px dark),
+            // inside the existing 15%-of-face reserve so nothing
+            // clips and faces keep exact size/place. Pressed
+            // (:active) drops the outer pair and sinks in with
+            // inset shadows instead (drawn after the face).
+            // Preview v28 colours: light 74,79,90, dark 3,3,5,
+            // pink light 172,78,106. No bold border/halo ring.
+            val lightCol = if (pink) 0xFFAC4E6A.toInt() else 0xFF4A4F5A.toInt()
+            val darkCol = 0xFF030305.toInt()
+            if (halo && !pressedState && faceDia > 0f) {
+                val offset = faceDia * 0.055f
+                val blur = max(faceDia * 0.09f, 1f)
+                // Wide soft pass, then a tighter pass for definition.
+                for (pass in 0..1) {
+                    val o = if (pass == 0) offset else offset * 0.5f
+                    val bl = if (pass == 0) blur else blur * 0.45f
+                    shadowPaint.style = Paint.Style.FILL
+                    shadowPaint.maskFilter =
+                        BlurMaskFilter(bl, BlurMaskFilter.Blur.NORMAL)
+                    // Bottom-right: dark shadow.
+                    shadowPaint.color = darkCol
+                    shadowPaint.alpha = if (pass == 0) 205 else 150
+                    canvas.drawRoundRect(
+                        RectF(rect.left + o, rect.top + o, rect.right + o, rect.bottom + o),
+                        r, r, shadowPaint
+                    )
+                    // Top-left: soft light.
+                    shadowPaint.color = lightCol
+                    shadowPaint.alpha = if (pass == 0) 150 else 95
+                    canvas.drawRoundRect(
+                        RectF(rect.left - o, rect.top - o, rect.right - o, rect.bottom - o),
+                        r, r, shadowPaint
+                    )
+                }
+                shadowPaint.maskFilter = null
+            }
+            if (cachedBounds != b) {
+                cachedBounds = Rect(b)
+                cachedShader = RadialGradient(
+                    rect.centerX(), rect.top + rect.height() * 0.30f,
+                    max(max(rect.width(), rect.height()) * 0.78f, 1f),
+                    when {
+                        white -> intArrayOf(0xFFFFFFFF.toInt(), 0xFFF2F2F2.toInt(), 0xFFD9D9D9.toInt())
+                        black -> intArrayOf(0xFF050505.toInt(), 0xFF000000.toInt(), 0xFF000000.toInt())
+                        pink -> intArrayOf(0xFFB83256.toInt(), 0xFF84223C.toInt(), 0xFF5E1629.toInt())
+                        darker -> intArrayOf(0xFF2B2D32.toInt(), 0xFF1E1F23.toInt(), 0xFF141518.toInt())
+                        else -> intArrayOf(0xFF34363C.toInt(), 0xFF2A2B30.toInt(), 0xFF24252A.toInt())
+                    },
+                    floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+                )
+                // Edge bevel only at the rim: v1.73 v28 light
+                // top-left fading to dark bottom-right, matching
+                // the outer pair; pressed flips it (dark
+                // top-left, light bottom-right) like the inset
+                // shadows. Nothing inside the rim at rest — no
+                // lines/arcs inside any circle.
+                val rimCols = when {
+                    white -> intArrayOf(0xFFFFFFFF.toInt(), 0xFFC9CCD0.toInt(), 0xFF9AA0A6.toInt())
+                    black -> intArrayOf(0xFFA04A64.toInt(), 0xFF6B2A3F.toInt(), 0xFF2A1219.toInt())
+                    pink -> intArrayOf(0xFF9A5A70.toInt(), 0xFF5E2A3C.toInt(), 0xFF2E141D.toInt())
+                    else -> intArrayOf(0xFF6B707A.toInt(), 0xFF43464E.toInt(), 0xFF17181B.toInt())
+                }
+                cachedRimShader = LinearGradient(
+                    rect.left, rect.top, rect.right, rect.bottom,
+                    rimCols, floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
+                )
+                cachedRimPressedShader = LinearGradient(
+                    rect.left, rect.top, rect.right, rect.bottom,
+                    intArrayOf(rimCols[2], rimCols[1], rimCols[0]),
+                    floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
+                )
+            }
+            fillPaint.shader = cachedShader
+            canvas.drawRoundRect(rect, r, r, fillPaint)
+            if (pressedState && faceDia > 0f) {
+                // v1.73 v28 pressed inset (CSS :active inset
+                // 4px 4px 8px dark, inset -4px -4px 8px light):
+                // blurred stroke outlines shifted inside the
+                // clipped face — dark band inside top-left,
+                // light band inside bottom-right. The circle/
+                // pill reads pushed into the surface.
+                canvas.save()
+                val clip = Path().apply { addRoundRect(rect, r, r, Path.Direction.CW) }
+                canvas.clipPath(clip)
+                val o = faceDia * 0.045f
+                shadowPaint.style = Paint.Style.STROKE
+                shadowPaint.strokeWidth = faceDia * 0.18f
+                shadowPaint.maskFilter = BlurMaskFilter(
+                    max(faceDia * 0.07f, 1f), BlurMaskFilter.Blur.NORMAL
+                )
+                shadowPaint.color = darkCol
+                shadowPaint.alpha = 235
+                canvas.drawRoundRect(
+                    RectF(rect.left + o, rect.top + o, rect.right + o, rect.bottom + o),
+                    r, r, shadowPaint
+                )
+                shadowPaint.color = lightCol
+                shadowPaint.alpha = 200
+                canvas.drawRoundRect(
+                    RectF(rect.left - o, rect.top - o, rect.right - o, rect.bottom - o),
+                    r, r, shadowPaint
+                )
+                shadowPaint.maskFilter = null
+                shadowPaint.style = Paint.Style.FILL
+                canvas.restore()
+            }
+            edgePaint.shader = if (pressedState) cachedRimPressedShader else cachedRimShader
+            val inset = edgePaint.strokeWidth / 2f
+            canvas.drawRoundRect(
+                RectF(rect.left + inset, rect.top + inset, rect.right - inset, rect.bottom - inset),
+                max(r - inset, 0f), max(r - inset, 0f), edgePaint
+            )
+            // v1.64 v16 kept: NO lines/arcs inside any circle or
+            // pill ("I don't want lines on my circles"). The
+            // neumorphic effect is around the face only; inside
+            // the rim is just the icon/text itself.
+        }
+        override fun getOutline(outline: Outline) {
+            val f = faceRect(bounds)
+            val fr = Rect(
+                f.left.toInt(), f.top.toInt(), f.right.toInt(), f.bottom.toInt()
+            )
+            if (radiusDp == -1) outline.setOval(fr)
+            else outline.setRoundRect(fr, minOf(fr.width(), fr.height()) / 2f)
+        }
+        override fun setAlpha(alpha: Int) { fillPaint.alpha = alpha; invalidateSelf() }
+        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+            fillPaint.colorFilter = colorFilter; invalidateSelf()
+        }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.OPAQUE
+    }
+
+    /** v1.58: bold halo on EVERY charcoal button/icon (his
+     *  correction — v1.57 only had it on top + dock). Call sites
+     *  enlarge the box / padding by the 15%-of-face reserve and
+     *  pull margins back, so faces keep their exact size/place
+     *  and the halo draws in the reserved space, unclipped.
+     *  Halo views need a software layer (BlurMaskFilter). */
+    private fun charcoalButton(
+        radiusDp: Int = -2, pink: Boolean = false, halo: Boolean = true,
+        white: Boolean = false, edgeShadow: Boolean = false, black: Boolean = false
+    ): Drawable = CharcoalDrawable(
+        resources.displayMetrics.density, radiusDp, pink, halo = halo,
+        white = white, edgeShadow = edgeShadow, black = black,
+        rimColor = if (white) 0xFFB8BCC0.toInt()
+            else if (pink) 0xFF9A7E88.toInt() else 0xFF7D8189.toInt()
+    )
+
+    /** Top-right Search/Settings circle with the v9 bold halo.
+     *  Box is 62dp for a 48dp face (7dp reserve each side);
+     *  call-site negative margins keep the layout footprint 48dp. */
+    private fun boldHaloCircle(): Drawable = charcoalButton(-1, halo = true)
+
     /**
      * Liquid glass EXACTLY like Nviime's reference photo (v1.14):
      * translucent frosted surfaces where content behind is BLURRED and
@@ -753,7 +1394,8 @@ class MainActivity : Activity() {
         private val edgeWidthDp: Float = 1f,
         /** Soft radial top highlight on circles (dock discs, v1.26):
          *  reads as glass volume, not an inner ring. */
-        private val circleSheen: Boolean = false
+        private val circleSheen: Boolean = false,
+        private val blurRadiusDp: Float = BLUR_RADIUS_DP
     ) : Drawable() {
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -766,6 +1408,13 @@ class MainActivity : Activity() {
             strokeWidth = edgeWidthDp * density
         }
         private var node: RenderNode? = null
+        // v1.48: cached per-bounds objects (draw() allocated a Path +
+        // gradients every frame for every glass surface).
+        private var cachedBounds: Rect? = null
+        private var cachedPath: Path? = null
+        private var cachedFillShader: LinearGradient? = null
+        private var cachedFallbackShader: LinearGradient? = null
+        private var cachedCircleSheen: RadialGradient? = null
 
         companion object {
             /** True while recording a backdrop: glass inside the captured
@@ -808,7 +1457,7 @@ class MainActivity : Activity() {
             // included: background bounds may not start at 0,0).
             val hx = (hostLoc[0] - rootLoc[0] + b.left).toFloat()
             val hy = (hostLoc[1] - rootLoc[1] + b.top).toFloat()
-            val pad = (BLUR_RADIUS_DP * density).toInt()
+            val pad = (blurRadiusDp * density).toInt()
             val w = b.width() + pad * 2
             val h = b.height() + pad * 2
             val n = node ?: RenderNode("liquidGlassBackdrop").also { node = it }
@@ -828,7 +1477,7 @@ class MainActivity : Activity() {
             } finally {
                 capturing = false
             }
-            val blurPx = BLUR_RADIUS_DP * density
+            val blurPx = blurRadiusDp * density
             n.setRenderEffect(
                 RenderEffect.createBlurEffect(blurPx, blurPx, Shader.TileMode.CLAMP)
             )
@@ -845,15 +1494,25 @@ class MainActivity : Activity() {
 
         override fun draw(canvas: Canvas) {
             val b = bounds
+            // v1.53: dock tabs shrink to width 0 while collapsing;
+            // never build gradients/paths for empty bounds.
+            if (b.width() <= 0 || b.height() <= 0) return
             val r = radius(b)
             val rect = RectF(
                 b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat()
             )
             val blurred = drawBlurredBackdrop(canvas, b, r)
+            if (cachedBounds != b) {
+                cachedBounds = Rect(b)
+                cachedPath = Path().apply { addRoundRect(rect, r, r, Path.Direction.CW) }
+                cachedFillShader = gradientFor(colors, b)
+                cachedFallbackShader = gradientFor(fallbackColors, b)
+                cachedCircleSheen = null
+            }
             // Translucent tint over blurred backdrop; near-opaque frosted
             // fallback when blur is unavailable (API < 31 / capture fail).
-            fillPaint.shader = gradientFor(if (blurred || backdrop == null) colors else fallbackColors, b)
-            val clip = Path().apply { addRoundRect(rect, r, r, Path.Direction.CW) }
+            fillPaint.shader = if (blurred || backdrop == null) cachedFillShader else cachedFallbackShader
+            val clip = cachedPath!!
             canvas.save()
             canvas.clipPath(clip)
             canvas.drawRect(rect, fillPaint)
@@ -861,19 +1520,20 @@ class MainActivity : Activity() {
             // inner faceted ring inside dock/heart/detail circles.
             // Dock discs instead get a soft radial top highlight
             // (v1.26) so the filled glass has volume without a ring.
-            if (radiusDp != -1) {
-                canvas.drawRect(
-                    rect.left, rect.top, rect.right, rect.top + b.height() * 0.55f, sheenPaint
-                )
-            } else if (circleSheen) {
-                circleSheenPaint.shader = android.graphics.RadialGradient(
-                    rect.centerX() - b.width() * 0.16f,
-                    rect.top + b.height() * 0.20f,
-                    b.width() * 0.62f,
-                    intArrayOf(0x4DFFFFFF, 0x14FFFFFF, 0x00FFFFFF),
-                    floatArrayOf(0f, 0.55f, 1f),
-                    Shader.TileMode.CLAMP
-                )
+            // v1.63 v15: no sheen band on wide glass surfaces —
+            // clean rim only, no line/band across panels/cards.
+            if (radiusDp == -1 && circleSheen) {
+                if (cachedCircleSheen == null) {
+                    cachedCircleSheen = RadialGradient(
+                        rect.centerX() - b.width() * 0.16f,
+                        rect.top + b.height() * 0.20f,
+                        max(b.width() * 0.62f, 1f),
+                        intArrayOf(0x4DFFFFFF, 0x14FFFFFF, 0x00FFFFFF),
+                        floatArrayOf(0f, 0.55f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                }
+                circleSheenPaint.shader = cachedCircleSheen
                 canvas.drawRect(rect, circleSheenPaint)
             }
             canvas.restore()
@@ -882,6 +1542,12 @@ class MainActivity : Activity() {
                 RectF(rect.left + inset, rect.top + inset, rect.right - inset, rect.bottom - inset),
                 max(r - inset, 0f), max(r - inset, 0f), edgePaint
             )
+            // v1.61 v13: neumorphic edge on EVERY liquid-glass
+            // surface (Latest panel, detail card, Settings hero/
+            // Developer/grouped cards, Requests cards, search
+            // field, request/update/progress dialog cards) —
+            // v1.60 left these flat ("not on all icons").
+            drawNeumorphicEdge(canvas, rect, r, density)
         }
 
         override fun getOutline(outline: Outline) {
@@ -908,6 +1574,7 @@ class MainActivity : Activity() {
             this.text = text
             textSize = sizeSp
             setTextColor(color)
+            includeFontPadding = false
             if (bold) setTypeface(typeface, Typeface.BOLD)
         }
 
@@ -918,11 +1585,13 @@ class MainActivity : Activity() {
             textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            background = if (filled) rounded(ACCENT, 24)
-            else liquidGlass(24)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
+            background = charcoalButton(-2, pink = filled)
+            // +6dp padding = halo reserve; face size unchanged.
+            setPadding(dp(22), dp(16), dp(22), dp(16))
+            minHeight = 0; minimumHeight = 0
             stateListAnimator = null
             elevation = 0f
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
             setOnClickListener { onClick() }
         }
 
@@ -931,9 +1600,9 @@ class MainActivity : Activity() {
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            background = if (filled) rounded(ACCENT, 24)
-            else liquidGlass(24)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
+            background = charcoalButton(-2, pink = filled)
+            setPadding(dp(22), dp(16), dp(22), dp(16))
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
             isClickable = true
             isFocusable = true
             contentDescription = text
@@ -967,13 +1636,7 @@ class MainActivity : Activity() {
     private fun frostedGlassCircle(
         backdropRoot: (() -> View?)? = null,
         backdrop: ((Canvas) -> Unit)? = null
-    ): Drawable = LiquidGlassDrawable(
-        resources.displayMetrics.density, -1,
-        intArrayOf(0x66DCEBE5.toInt(), 0x59B9D2C9.toInt(), 0x4D8FB0A4.toInt()),
-        0x80FFFFFF.toInt(), sheenAlpha = 0x40,
-        backdropRoot = backdropRoot, backdrop = backdrop,
-        fallbackColors = intArrayOf(0xFFDCEBE5.toInt(), 0xFBB9D2C9.toInt(), 0xFA47665E.toInt())
-    )
+    ): Drawable = charcoalButton(-1)
 
     private fun glassCircleButton(
         kind: IconKind, sizeDp: Int, description: String,
@@ -984,6 +1647,7 @@ class MainActivity : Activity() {
             backdrop = backdropImage?.let { img -> { c: Canvas -> img.draw(c) } }
         )
         elevation = 0f
+        setLayerType(View.LAYER_TYPE_SOFTWARE, null)
         isClickable = true
         isFocusable = true
         contentDescription = description
@@ -996,10 +1660,14 @@ class MainActivity : Activity() {
         setOnClickListener { onClick() }
     }
 
-    private fun badgePill(text: String, filled: Boolean = true): TextView =
+    private fun badgePill(text: String, filled: Boolean = true, black: Boolean = false): TextView =
         label(text, 11f, Color.WHITE, bold = true).apply {
-            background = if (filled) rounded(ACCENT, 10) else rounded(0x99000000.toInt(), 10)
-            setPadding(dp(8), dp(3), dp(8), dp(3))
+            // v1.61 v13: badges neumorphic too (Featured/LIVE/4K).
+            background = if (black) rounded(Color.BLACK, 999, ACCENT)
+                else charcoalButton(-2, pink = filled)
+            elevation = 0f
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            setPadding(dp(13), dp(8), dp(13), dp(8))
         }
 
     private fun heartButton(
@@ -1013,6 +1681,7 @@ class MainActivity : Activity() {
                 backdrop = backdropImage?.let { img -> { c: Canvas -> img.draw(c) } }
             )
             elevation = 0f
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
             isClickable = true
             isFocusable = true
             contentDescription = "Favorite"
@@ -1032,13 +1701,420 @@ class MainActivity : Activity() {
             paint()
             onToggled()
         }
-        heart.layoutParams = FrameLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        heart.layoutParams = FrameLayout.LayoutParams(dp((sizeDp * 1.3f).toInt()), dp((sizeDp * 1.3f).toInt()))
         registerBlurView(heart)
         return heart
     }
 
     private fun toast(msg: String) {
         runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+    }
+
+    // ---------- in-app updates (v1.32) ----------
+
+    private fun installedVersionCode(): Long = try {
+        val info = packageManager.getPackageInfo(packageName, 0)
+        if (Build.VERSION.SDK_INT >= 28) info.longVersionCode
+        else @Suppress("DEPRECATION") info.versionCode.toLong()
+    } catch (e: Exception) {
+        0L
+    }
+
+    private fun installedVersionName(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "1.36"
+    } catch (e: Exception) {
+        "1.32"
+    }
+
+    /** Anonymous install/active ping (v1.74): random UUID kept in
+     *  app-private prefs + app version only. No ANDROID_ID, name,
+     *  location, or personal data. Once per process launch, off the
+     *  UI thread, failures silent so startup is never blocked. */
+    private fun pingAppStats() {
+        try {
+            val prefs = getSharedPreferences("nviime_walls_stats", Context.MODE_PRIVATE)
+            var installId = prefs.getString("install_id", null)
+            if (installId.isNullOrBlank()) {
+                installId = UUID.randomUUID().toString()
+                prefs.edit().putString("install_id", installId).apply()
+            }
+            val id = installId
+            val name = installedVersionName()
+            val code = installedVersionCode()
+            Thread {
+                try { Backend.pingApp(id, name, code) } catch (e: Exception) {}
+            }.start()
+        } catch (e: Exception) {
+            // Stats are best-effort; never block startup.
+        }
+    }
+
+    /**
+     * Fetches /api/version; if a newer build is published, shows the
+     * liquid-glass update dialog. Auto-checks run once per session and
+     * fail silently offline; manual checks (Settings) always report back.
+     */
+    private fun checkForUpdates(manual: Boolean) {
+        if (updateDialogShowing || updateDownloading) return
+        if (!manual && updateCheckedThisSession) return
+        updateCheckedThisSession = true
+        if (manual) toast("Checking for updates…")
+        Thread {
+            try {
+                val latest = Backend.fetchVersion()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    when {
+                        latest.versionCode > installedVersionCode() &&
+                            latest.apkUrl.isNotBlank() -> showUpdateDialog(latest)
+                        manual -> toast(
+                            "You're up to date · Nviime Walls v${installedVersionName()}"
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                // Offline / backend unreachable: silent unless user asked.
+                if (manual) toast("Couldn't check for updates — try again later")
+            }
+        }.start()
+    }
+
+    private fun showUpdateDialog(latest: Backend.AppVersion) {
+        if (updateDialogShowing || isFinishing || isDestroyed) return
+        updateDialogShowing = true
+        val shown = latest.publicVersion.ifBlank { "v${latest.versionName}" }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = LiquidGlassDrawable(
+                resources.displayMetrics.density, 28,
+                intArrayOf(0xE62A2C2F.toInt(), 0xE01E2022.toInt(), 0xE017181A.toInt()),
+                0x73FFFFFF.toInt(), sheenAlpha = 0x33
+            )
+            setPadding(dp(24), dp(26), dp(24), dp(20))
+        }
+        // Emblem with a gentle bounce/pulse while the dialog is up.
+        val emblem = emblemView(76)
+        card.addView(emblem, LinearLayout.LayoutParams(dp(76), dp(76)))
+        card.addView(label("Update available", 22f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(14), 0, 0)
+        })
+        card.addView(label("Nviime Walls $shown is ready", 15f, CYAN, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, 0)
+        })
+        if (latest.notes.isNotBlank()) {
+            card.addView(label(latest.notes, 14.5f, MUTED).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(10), 0, 0)
+            })
+        }
+        card.addView(
+            label("You have v${installedVersionName()}", 13f, MUTED).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(10), 0, 0)
+            }
+        )
+        // Shimmer sweep overlay, clipped to the glass card's corners.
+        val shimmer = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(0x00FFFFFF, 0x2EFFFFFF, 0x00FFFFFF)
+            )
+            isClickable = false
+            isFocusable = false
+        }
+        val root = FrameLayout(this).apply {
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(28).toFloat())
+                }
+            }
+            addView(card, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+            addView(shimmer, FrameLayout.LayoutParams(
+                dp(130), ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+        }
+        val dialog = AlertDialog.Builder(this).setView(root).create()
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            clipChildren = false; clipToPadding = false
+            setPadding(0, dp(14), 0, 0)
+        }
+        buttons.addView(pillButton("Later", filled = false) {
+            dialog.dismiss()
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginEnd = dp(0); topMargin = dp(-6); bottomMargin = dp(-6) })
+        val updateBtn = pillButton("Update", filled = true) {
+            dialog.dismiss()
+            downloadAndInstallUpdate(latest)
+        }
+        buttons.addView(updateBtn)
+        card.addView(buttons)
+
+        var animating = true
+        dialog.setOnDismissListener {
+            animating = false
+            updateDialogShowing = false
+            root.animate().cancel()
+            emblem.animate().cancel()
+            updateBtn.animate().cancel()
+            shimmer.animate().cancel()
+        }
+        try {
+            dialog.show()
+            dialog.window?.setBackgroundDrawable(
+                android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            )
+            // Entrance: slide up + fade + scale in, smooth decelerate.
+            root.alpha = 0f
+            root.translationY = dp(56).toFloat()
+            root.scaleX = 0.92f
+            root.scaleY = 0.92f
+            root.animate()
+                .alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
+                .setDuration(420)
+                .setInterpolator(DecelerateInterpolator(1.6f))
+                .start()
+            // Emblem gentle bounce/pulse loop.
+            fun emblemPulse(up: Boolean) {
+                if (!animating) return
+                emblem.animate()
+                    .translationY(if (up) -dp(7).toFloat() else 0f)
+                    .scaleX(if (up) 1.05f else 1f)
+                    .scaleY(if (up) 1.05f else 1f)
+                    .setDuration(750)
+                    .setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
+                    .withEndAction { emblemPulse(!up) }
+                    .start()
+            }
+            emblemPulse(true)
+            // Update button subtle pulse loop.
+            fun buttonPulse(big: Boolean) {
+                if (!animating) return
+                updateBtn.animate()
+                    .scaleX(if (big) 1.045f else 1f)
+                    .scaleY(if (big) 1.045f else 1f)
+                    .setDuration(800)
+                    .setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
+                    .withEndAction { buttonPulse(!big) }
+                    .start()
+            }
+            buttonPulse(true)
+            // Sparkle/shimmer sweep across the glass, repeating with a pause.
+            root.post {
+                fun sweep() {
+                    if (!animating || root.width == 0) return
+                    shimmer.translationX = -dp(150).toFloat()
+                    shimmer.alpha = 1f
+                    shimmer.animate()
+                        .translationX(root.width.toFloat())
+                        .setDuration(1400)
+                        .setStartDelay(500)
+                        .setInterpolator(DecelerateInterpolator(1.2f))
+                        .withEndAction {
+                            if (animating) root.postDelayed({ sweep() }, 1600)
+                        }
+                        .start()
+                }
+                sweep()
+            }
+        } catch (e: Exception) {
+            animating = false
+            updateDialogShowing = false
+        }
+    }
+
+    /** Downloads the release APK from the backend proxy
+     *  (/api/update.apk; redirects still followed for safety) with a
+     *  progress dialog, retries once on failure, then hands it to the
+     *  system installer. Failure toast carries the real reason. */
+    private fun downloadAndInstallUpdate(latest: Backend.AppVersion) {
+        if (updateDownloading) return
+        updateDownloading = true
+        val progress = ProgressBar(
+            this, null, android.R.attr.progressBarStyleHorizontal
+        ).apply {
+            max = 100
+            isIndeterminate = true
+        }
+        val status = label("Downloading update…", 14.5f, MUTED)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = LiquidGlassDrawable(
+                resources.displayMetrics.density, 28,
+                intArrayOf(0xE62A2C2F.toInt(), 0xE01E2022.toInt(), 0xE017181A.toInt()),
+                0x73FFFFFF.toInt(), sheenAlpha = 0x33
+            )
+            setPadding(dp(24), dp(24), dp(24), dp(20))
+            addView(label("Updating Nviime Walls", 20f, Color.WHITE, bold = true))
+            addView(status.apply { setPadding(0, dp(8), 0, dp(14)) })
+            addView(progress, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+        }
+        val dialog = AlertDialog.Builder(this).setView(card)
+            .setCancelable(false).create()
+        try {
+            dialog.show()
+            dialog.window?.setBackgroundDrawable(
+                android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            )
+        } catch (e: Exception) {
+            // Progress dialog is cosmetic; download still proceeds.
+        }
+        Thread {
+            val dir = File(cacheDir, "updates").apply { mkdirs() }
+            val name = "NviimeWalls-${latest.publicVersion.ifBlank { "update" }}.apk"
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val dest = File(dir, name)
+
+            fun downloadOnce() {
+                var expectedBytes = -1L
+                var current = latest.apkUrl
+                var redirects = 0
+                while (true) {
+                    val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        connectTimeout = 15000
+                        readTimeout = 120000
+                        setRequestProperty("User-Agent", "NviimeWalls/${installedVersionName()} (Android)")
+                    }
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val location = conn.getHeaderField("Location")
+                        conn.disconnect()
+                        if (location.isNullOrBlank() || ++redirects > 8) {
+                            throw IllegalStateException("Download redirect failed")
+                        }
+                        current = URL(URL(current), location).toString()
+                        continue
+                    }
+                    if (code !in 200..299) {
+                        conn.disconnect()
+                        throw IllegalStateException("Download failed: HTTP $code")
+                    }
+                    val total = conn.contentLengthLong
+                    expectedBytes = total
+                    conn.inputStream.use { input ->
+                        dest.outputStream().use { out ->
+                            val buf = ByteArray(64 * 1024)
+                            var done = 0L
+                            var lastPct = -1
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                done += n
+                                if (total > 0) {
+                                    val pct = (done * 100 / total).toInt()
+                                    if (pct != lastPct) {
+                                        lastPct = pct
+                                        runOnUiThread {
+                                            progress.isIndeterminate = false
+                                            progress.progress = pct
+                                            status.text = "Downloading update… $pct%"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    conn.disconnect()
+                    break
+                }
+                if (!dest.isFile || dest.length() == 0L) {
+                    throw IllegalStateException("Downloaded file is empty")
+                }
+                if (expectedBytes > 0 && dest.length() != expectedBytes) {
+                    throw IllegalStateException(
+                        "Download incomplete (${dest.length()}/$expectedBytes bytes)"
+                    )
+                }
+                // APKs are ZIPs: refuse anything that isn't (e.g. an
+                // HTML/JSON error page saved as .apk).
+                val magic = ByteArray(2)
+                val magicLen = dest.inputStream().use { it.read(magic) }
+                if (magicLen < 2 || magic[0] != 'P'.code.toByte() ||
+                    magic[1] != 'K'.code.toByte()
+                ) {
+                    throw IllegalStateException("Downloaded file is not an APK")
+                }
+            }
+
+            var lastError: Exception? = null
+            for (attempt in 1..2) {
+                try {
+                    if (attempt > 1) {
+                        runOnUiThread {
+                            progress.isIndeterminate = true
+                            status.text = "Retrying download…"
+                        }
+                        Thread.sleep(1200)
+                    }
+                    downloadOnce()
+                    lastError = null
+                    break
+                } catch (e: Exception) {
+                    lastError = e
+                }
+            }
+            val error = lastError
+            runOnUiThread {
+                try { dialog.dismiss() } catch (e: Exception) {}
+                updateDownloading = false
+                if (error == null) {
+                    installUpdateApk(dest)
+                } else {
+                    val reason = (error.message ?: error.javaClass.simpleName)
+                        .take(90)
+                    toast("Update download failed: $reason")
+                }
+            }
+        }.start()
+    }
+
+    private fun installUpdateApk(apk: File) {
+        // Android 8+: per-app "install unknown apps" grant. If missing,
+        // send the user to that settings screen; the downloaded APK stays
+        // in cache and tapping Update again after granting installs it.
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            toast("Allow Nviime Walls to install updates, then tap Update again")
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } catch (e: Exception) {
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES))
+                } catch (e2: Exception) {
+                    toast("Open Settings → Apps → Nviime Walls → Install unknown apps")
+                }
+            }
+            return
+        }
+        try {
+            val uri = Uri.parse(
+                "content://com.nviime.walls.files/updates/${Uri.encode(apk.name)}"
+            )
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        } catch (e: Exception) {
+            toast("Couldn't open the installer — download it from GitHub instead")
+            openUrl("https://github.com/Nviime/nviime-walls/releases")
+        }
     }
 
     // ---------- gallery ----------
@@ -1050,36 +2126,36 @@ class MainActivity : Activity() {
         val screen = FrameLayout(this).apply {
             background = gradient(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0xFF0B3D3A.toInt(), 0xFF0E4741.toInt(), 0xFF14524C.toInt())
+                // v1.62 v14: dark background like his 1-wave photo
+                // (#1C1D1F family); pink #84223C accents only.
+                intArrayOf(0xFF232428.toInt(), 0xFF1C1D1F.toInt(), 0xFF141517.toInt())
             )
         }
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // Settings (v1.46, Nviime circled the whole home header with
+        // an X): no logo/name, headline, online line, tabs, search or
+        // category chips there — Settings gets its own top row with
+        // back + title at the left and the emblem at the right.
+        if (!settingsOpen) {
         content.addView(buildHeader())
 
         // Reference tab row: All / Trending / Popular + circular search.
         val tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(20), dp(22), dp(20), 0)
+            // v1.66 v19: top padding trimmed — tab boxes now
+            // carry their full shadow reserve (no negative
+            // margins), so faces sit where they did.
+            setPadding(dp(14), dp(12), dp(14), 0)
+            clipChildren = false; clipToPadding = false
         }
         tabsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false; clipToPadding = false
         }
         tabBar.addView(tabsRow, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        val searchBtn = iconCircleButton(
-            IconKind.SEARCH, 56, tealGlassCircle(), "Search wallpapers", insetFrac = 0.32f
-        ) {
-            searchVisible = !searchVisible
-            searchRowRef?.visibility = if (searchVisible) View.VISIBLE else View.GONE
-            if (searchVisible) {
-                searchField?.requestFocus()
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE)
-                    as android.view.inputmethod.InputMethodManager
-                imm.showSoftInput(searchField, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
-            }
-        }
-        tabBar.addView(searchBtn, LinearLayout.LayoutParams(dp(56), dp(56)))
+        // Search lives top-right in header (v1.49); no duplicate here.
         content.addView(tabBar)
         renderTabs()
 
@@ -1087,6 +2163,7 @@ class MainActivity : Activity() {
         val searchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false; clipToPadding = false
             setPadding(dp(20), dp(14), dp(20), 0)
             visibility = if (searchVisible || searchQuery.isNotBlank()) View.VISIBLE else View.GONE
         }
@@ -1098,17 +2175,19 @@ class MainActivity : Activity() {
             textSize = 16f
             gravity = Gravity.CENTER_VERTICAL
             setSingleLine(true)
-            background = liquidGlass(26)
-            setPadding(dp(46), dp(12), dp(18), dp(12))
+            background = liquidGlass(25)
+            setPadding(dp(58), dp(12), dp(18), dp(12))
             setText(searchQuery)
             setSelection(text.length)
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
                     searchQuery = s?.toString() ?: ""
-                    if (searchQuery.isNotBlank()) settingsOpen = false
+                    if (searchQuery.isNotBlank()) { settingsOpen = false; requestsOpen = false }
                     updateNavSelection()
-                    renderContent()
+                    // v1.48: debounce — was a full grid rebuild per keystroke.
+                    uiHandler.removeCallbacksAndMessages(SEARCH_TOKEN)
+                    uiHandler.postDelayed({ renderContent() }, SEARCH_TOKEN, 250)
                 }
                 override fun afterTextChanged(s: Editable?) {}
             })
@@ -1118,29 +2197,70 @@ class MainActivity : Activity() {
         searchWrap.addView(search, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ))
+        // v1.61 v13: search icon in its own neumorphic circle.
+        val searchIconCircle = FrameLayout(this).apply {
+            background = charcoalButton(-1)
+            elevation = 0f
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            addView(
+                IconView(this@MainActivity, IconKind.SEARCH, Color.WHITE),
+                FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER)
+            )
+        }
         searchWrap.addView(
-            IconView(this, IconKind.SEARCH, MUTED),
-            FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER_VERTICAL or Gravity.START).apply {
-                marginStart = dp(16)
+            searchIconCircle,
+            FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER_VERTICAL or Gravity.START).apply {
+                marginStart = dp(3)
             }
         )
         searchRow.addView(searchWrap, LinearLayout.LayoutParams(0, dp(50), 1f))
         content.addView(searchRow)
 
+        // v1.68 v21: Quality filter row — HD / 4K / 8K Ultra HD
+        // only, stretched to fill the row with real gaps.
+        // AMOLED lives in the section chips below (one AMOLED).
+        qualityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(15), dp(5), dp(15), 0)
+            clipChildren = false; clipToPadding = false
+        }
+        content.addView(qualityRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        renderQuality()
+
         // Category chips (sections stay reachable).
         val chipsScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
-            setPadding(dp(20), dp(14), dp(20), dp(6))
+            // v1.66 v19: side padding trimmed by the chip
+            // reserve so the first chip face aligns at 20dp;
+            // top padding leaves a clear row gap under the
+            // tabs with both shadows fully drawn.
+            setPadding(dp(15), dp(5), dp(15), 0)
             clipToPadding = false
+            clipChildren = false
         }
-        chipsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        chipsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipChildren = false; clipToPadding = false
+        }
         chipsScroll.addView(chipsRow)
         content.addView(chipsScroll)
         renderChips()
+        } else {
+            tabsRow = null
+            chipsRow = null
+            qualityRow = null
+            searchRowRef = null
+            searchField = null
+            statusText = null
+            statusDot = null
+            statusProgress = null
+        }
 
         gridBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(6), 0, dp(150))
+            clipChildren = false; clipToPadding = false
+            setPadding(0, dp(8), 0, dp(150))
         }
         content.addView(gridBox)
 
@@ -1152,7 +2272,41 @@ class MainActivity : Activity() {
         screenRoot = screen
         // Dock glass blurs the scrolling content behind it: refresh
         // its backdrop on every scroll frame.
-        scroll.setOnScrollChangeListener { _, _, _, _, _ -> navDock?.invalidate() }
+        lastScrollY = 0; scrollAccum = 0
+        scroll.setOnTouchListener { _, ev ->
+            // Only user scrolls shrink the dock (not programmatic
+            // smoothScrollTo from tab taps); fling grace after lift.
+            if (ev.actionMasked == android.view.MotionEvent.ACTION_MOVE ||
+                ev.actionMasked == android.view.MotionEvent.ACTION_UP ||
+                ev.actionMasked == android.view.MotionEvent.ACTION_CANCEL
+            ) userTouchScrollUntil = System.currentTimeMillis() + 700
+            false
+        }
+        scroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            // v1.48: dock backdrop re-capture throttled (was every
+            // scroll frame); lazy thumb/section/masonry checks here.
+            val now = System.currentTimeMillis()
+            if (now - lastDockBlurMs >= 40) {
+                lastDockBlurMs = now
+                navDock?.invalidate()
+                requestFab?.invalidate()
+            }
+            val dy = scrollY - lastScrollY
+            lastScrollY = scrollY
+            if (scrollY <= dp(24)) {
+                scrollAccum = 0
+                if (dockCollapsed) setDockCollapsed(false)
+            } else if (now <= userTouchScrollUntil && dy != 0) {
+                if ((dy > 0) != (scrollAccum > 0)) scrollAccum = 0
+                scrollAccum += dy
+                if (!dockCollapsed && scrollAccum > dp(56)) {
+                    scrollAccum = 0; setDockCollapsed(true)
+                } else if (dockCollapsed && scrollAccum < -dp(36)) {
+                    scrollAccum = 0; setDockCollapsed(false)
+                }
+            }
+            checkPendingThumbs()
+        }
         screen.addView(scroll, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ))
@@ -1160,28 +2314,223 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM
         ))
+        if (!settingsOpen) {
+            // v1.50: moved well left per his red lines (was edge-
+            // clipped at 18dp inset) — 42dp from the right edge,
+            // whole pill + text fully on screen.
+            // Box 68dp for a 52dp face (halo reserve).
+            // v1.66 preview v19 (his words: "move request button
+            // up not on top of the dock"): bottom margin raised
+            // 88 -> 112dp so the face clears the dock top with a
+            // clear visible gap.
+            screen.addView(buildRequestFab(scroll), FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(68),
+                Gravity.BOTTOM or Gravity.END
+            ).apply {
+                marginEnd = dp(34); rightMargin = dp(34)
+                bottomMargin = dp(112)
+            })
+        } else {
+            requestFab = null
+        }
         setContentView(screen)
         updateStatus()
         updateNavSelection()
         renderContent()
     }
 
-    /** Reference top: logo + name, circular sparkle/refresh, big headline + pill. */
+
+    /** Floating Request pill: v1.50 100% liquid glass — real
+     *  backdrop blur of the scrolling cards behind it (API 31+
+     *  RenderEffect, same mechanism as detail glass), translucent
+     *  pink #84223C tint 55/48/42%, bright 65%-white rim, top
+     *  sheen; near-opaque pink frosted fallback below API 31.
+     *  Sits above the dock, inset well left of the screen edge. */
+    private fun buildRequestFab(scroll: ScrollView): View =
+        label("+  Request", 16f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = charcoalButton(-2, pink = true)
+            setPadding(dp(30), dp(12), dp(30), dp(12))
+            elevation = 0f
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            isClickable = true; isFocusable = true
+            contentDescription = "Request a wallpaper"
+            setOnClickListener { showRequestDialog() }
+            requestFab = this
+            registerBlurView(this)
+        }
+
+    private fun showRequestDialog() {
+        if (isFinishing || isDestroyed) return
+        var selectedCategory = "Anime"
+        var selectedStyle = ""
+        val pink = 0xFFF2A7C3.toInt()
+        // v1.50: dialog 100% liquid glass, rounded corners —
+        // translucent teal tint + bright rim + sheen over the
+        // window's real blur-behind (API 31+), frosted fallback.
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = LiquidGlassDrawable(
+                resources.displayMetrics.density, 28,
+                intArrayOf(0xB326282B.toInt(), 0xA61E2022.toInt(), 0x9917181A.toInt()),
+                0x8CFFFFFF.toInt(), sheenAlpha = 0x33, edgeWidthDp = 1.25f,
+                fallbackColors = intArrayOf(
+                    0xFF26282B.toInt(), 0xFF1E2022.toInt(), 0xFF17181A.toInt()
+                )
+            )
+            setPadding(dp(22), dp(22), dp(22), dp(22))
+            clipChildren = false; clipToPadding = false
+        }
+        clipRounded(card, 28)
+        val scroll = ScrollView(this).apply {
+            addView(card)
+            background = null
+        }
+        clipRounded(scroll, 28)
+        card.addView(label("Request a Wallpaper", 24f, Color.WHITE, bold = true))
+        card.addView(label("Tell us what you'd like to see.", 14.5f, MUTED).apply {
+            setPadding(0, dp(6), 0, dp(16))
+        })
+        fun chipRow(options: List<String>, initial: String, onPick: (String) -> Unit): View {
+            val chips = ArrayList<TextView>()
+            fun paint() {
+                for (c in chips) {
+                    val sel = c.text.toString() == initial || (c.tag == true)
+                    // tag holds selection; initial handled below
+                }
+            }
+            val outer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            var row: LinearLayout? = null
+            options.forEachIndexed { i, opt ->
+                if (i % 4 == 0) {
+                    row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        if (i > 0) setPadding(0, dp(8), 0, 0)
+                    }
+                    outer.addView(row)
+                }
+                val chip = label(opt, 13.5f, Color.WHITE, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(dp(18), dp(13), dp(18), dp(13))
+                    setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                    isClickable = true; isFocusable = true
+                    tag = (opt == initial)
+                }
+                chips.add(chip)
+                fun repaint() {
+                    for (c in chips) {
+                        val sel = c.tag == true
+                        c.background = charcoalButton(-2, pink = sel)
+                        c.elevation = 0f
+                    }
+                }
+                chip.setOnClickListener {
+                    val was = chip.tag == true
+                    for (c in chips) c.tag = false
+                    chip.tag = if (initial.isEmpty()) !was else true
+                    repaint()
+                    onPick(if (chip.tag == true) opt else "")
+                }
+                repaint()
+                row!!.addView(chip, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    // Halo reserve pulled back: face gaps/edges as before.
+                    marginStart = if (i % 4 != 0) dp(-2) else dp(-5)
+                    topMargin = dp(-5); bottomMargin = dp(-5)
+                })
+            }
+            return outer
+        }
+        card.addView(label("Category", 15f, pink, bold = true).apply { setPadding(0, 0, 0, dp(8)) })
+        card.addView(chipRow(listOf("Anime","Cars","Nature","Blossom","Cute","Space","Live","AMOLED","Other"),
+            selectedCategory) { if (it.isNotEmpty()) selectedCategory = it })
+        card.addView(label("Describe it", 15f, pink, bold = true).apply {
+            setPadding(0, dp(18), 0, dp(8))
+        })
+        val desc = EditText(this).apply {
+            hint = "Ronin under a pink moon, cherry blossoms, dark…"
+            setHintTextColor(MUTED); setTextColor(TEXT); textSize = 15.5f
+            gravity = Gravity.TOP or Gravity.START
+            minLines = 3; maxLines = 5
+            background = charcoalButton(20)
+            elevation = 0f
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            setPadding(dp(21), dp(19), dp(21), dp(19))
+        }
+        card.addView(desc, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        card.addView(label("Style (optional)", 15f, pink, bold = true).apply {
+            setPadding(0, dp(18), 0, dp(8))
+        })
+        card.addView(chipRow(listOf("Dark","Pink moon","Sunrise"), "") { selectedStyle = it })
+        // v1.50: Send smaller, pink #84223C liquid glass.
+        val send = label("Send Request", 15f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = charcoalButton(-2, pink = true)
+            elevation = 0f
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            setPadding(dp(32), dp(16), dp(32), dp(16))
+            isClickable = true; isFocusable = true
+        }
+        card.addView(send, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(12); bottomMargin = dp(-6); gravity = Gravity.CENTER_HORIZONTAL })
+        card.addView(label("Saved for Nviime to review ✓\nNo account needed", 13f, MUTED).apply {
+            gravity = Gravity.CENTER; setPadding(0, dp(12), 0, 0)
+        })
+        val dialog = AlertDialog.Builder(this).setView(scroll).create()
+        send.setOnClickListener {
+            val text = desc.text.toString().trim()
+            if (text.length < 3) { toast("Describe it a little more"); return@setOnClickListener }
+            send.isEnabled = false; send.text = "Sending…"
+            Thread {
+                try {
+                    Backend.sendRequest(selectedCategory, text.take(500), selectedStyle)
+                    runOnUiThread {
+                        dialog.dismiss()
+                        toast("Request saved for Nviime to review ✓")
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        send.isEnabled = true; send.text = "Send Request"
+                        toast("Couldn't send — check connection and try again")
+                    }
+                }
+            }.start()
+        }
+        dialog.show()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        // Real blur behind the rounded liquid-glass card (API 31+).
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                dialog.window?.attributes = dialog.window?.attributes?.apply {
+                    blurBehindRadius = dp(28)
+                }
+            }
+        } catch (t: Throwable) {}
+        dialog.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+    }
+
+    /** Reference top: logo + name, big headline + pill. (Sparkle removed v1.49.) */
     private fun buildHeader(): View {
         val inner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(52), dp(20), 0)
+            setPadding(dp(20), dp(48), dp(20), 0)
+            clipChildren = false; clipToPadding = false
         }
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false; clipToPadding = false
         }
         val logo = ImageView(this).apply {
-            try {
-                setImageDrawable(packageManager.getApplicationIcon(packageName))
-            } catch (e: Exception) {
-                setBackgroundColor(ACCENT)
-            }
+            logoEmblemBitmap()?.let { setImageBitmap(it) } ?: setBackgroundColor(ACCENT)
+            scaleType = ImageView.ScaleType.CENTER_CROP
             clipRounded(this, 22)
         }
         // Bigger header logo mark (v1.16, Nviime: "Make my app icon
@@ -1189,23 +2538,52 @@ class MainActivity : Activity() {
         topRow.addView(logo, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(12) })
         topRow.addView(label("Nviime Walls", 21f, Color.WHITE, bold = true),
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        val refreshBtn = iconCircleButton(
-            IconKind.SPARKLE, 52, tealGlassCircle(), "Refresh online gallery", insetFrac = 0.30f
-        ) { fetchOnline() }
-        topRow.addView(refreshBtn, LinearLayout.LayoutParams(dp(52), dp(52)))
+        // v1.49: circled top-right sparkle (no function) replaced
+        // with a working Search button toggling the search field.
+        // v1.56: Search first, Settings to its right at the far
+        // top-right corner (preview v6).
+        val searchBtn = iconCircleButton(
+            IconKind.SEARCH, 62, boldHaloCircle(), "Search wallpapers", insetFrac = 0.339f
+        ) {
+            searchVisible = !searchVisible
+            searchRowRef?.visibility = if (searchVisible) View.VISIBLE else View.GONE
+            if (searchVisible) {
+                searchField?.requestFocus()
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE)
+                    as android.view.inputmethod.InputMethodManager
+                imm.showSoftInput(searchField, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+        // v1.57: no elevation (downward-only) — the bold halo is
+        // equal on all sides. Negative margins: 62dp box, 48dp face,
+        // same footprint/gap as v1.56.
+        searchBtn.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+        topRow.addView(searchBtn, LinearLayout.LayoutParams(dp(62), dp(62)).apply {
+            marginStart = dp(-7); marginEnd = dp(-4)
+            topMargin = dp(-7); bottomMargin = dp(-7)
+        })
+        // v1.55: Settings moved out of the dock to top-right
+        // (his star icon, charcoal circle); v1.56 right of Search.
+        val settingsBtn = iconCircleButton(
+            IconKind.STAR, 62, boldHaloCircle(), "Settings", insetFrac = 0.306f
+        ) { openSettings() }
+        settingsBtn.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+        topRow.addView(settingsBtn, LinearLayout.LayoutParams(dp(62), dp(62)).apply {
+            marginEnd = dp(-7); topMargin = dp(-7); bottomMargin = dp(-7)
+        })
         inner.addView(topRow)
 
-        inner.addView(label("Wallpapers for", 42f, Color.WHITE, bold = true).apply {
-            setPadding(0, dp(26), 0, 0)
+        inner.addView(label("Wallpapers for", 40f, Color.WHITE, bold = true).apply {
+            setPadding(0, dp(22), 0, 0)
         })
         val line2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        line2.addView(label("Your Mood", 42f, Color.WHITE, bold = true))
-        line2.addView(label("HD & 4K", 12.5f, INK, bold = true).apply {
+        line2.addView(label("Your Mood", 40f, Color.WHITE, bold = true))
+        line2.addView(label("HD · 4K · 8K", 12.5f, INK, bold = true).apply {
             background = rounded(CYAN, 14)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(14), dp(8), dp(14), dp(8))
         }, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { marginStart = dp(12) })
@@ -1215,7 +2593,7 @@ class MainActivity : Activity() {
         val pill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(12), 0, 0)
+            setPadding(0, dp(10), 0, 0)
         }
         statusProgress = ProgressBar(this).apply {
             isIndeterminate = true
@@ -1249,10 +2627,10 @@ class MainActivity : Activity() {
                 setTypeface(typeface, Typeface.BOLD)
                 gravity = Gravity.CENTER
                 includeFontPadding = false
-                setTextColor(if (selected) INK else Color.WHITE)
-                background = if (selected) rounded(Color.WHITE, 28)
-                else liquidGlass(28)
-                elevation = dp(3).toFloat()
+                setTextColor(Color.WHITE)
+                background = charcoalButton(-2, pink = selected)
+                elevation = 0f
+                setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                 setPadding(dp(8), 0, dp(8), 0)
                 isClickable = true
                 isFocusable = true
@@ -1260,6 +2638,8 @@ class MainActivity : Activity() {
                     val wasSearching = searchQuery.isNotBlank()
                     searchQuery = ""
                     settingsOpen = false
+                    requestsOpen = false
+                    appStatsOpen = false
                     selectedCategory = null
                     dockBrowse = tab != "All"
                     homeTab = tab
@@ -1269,9 +2649,18 @@ class MainActivity : Activity() {
                     scrollRef?.post { scrollRef?.smoothScrollTo(0, 0) }
                 }
             }
+            // v1.66 preview v19 (his circled screenshot): no
+            // negative margins — they pulled the pills together
+            // so each pill's neumorphic shadow overlapped the
+            // neighbouring pill and clipped unevenly. Box 53dp
+            // for a ~41dp face; the 6dp reserve on each side is
+            // now real gap, so the shadow is perfect all around
+            // every pill and nothing touches.
             row.addView(chip, LinearLayout.LayoutParams(
-                0, dp(56), weights[tab] ?: 1f
-            ).apply { marginEnd = dp(10) })
+                0, dp(53), weights[tab] ?: 1f
+            ).apply {
+                marginEnd = if (tab == "Popular") 0 else dp(2)
+            })
         }
     }
 
@@ -1288,7 +2677,42 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun renderQuality() {
+        val row = qualityRow ?: return
+        row.removeAllViews()
+        for (labelText in listOf("HD", "4K", "8K Ultra HD")) {
+            val selected = qualityFilter == labelText
+            val chip = TextView(this).apply {
+                text = labelText
+                textSize = 14f
+                setTypeface(typeface, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                background = charcoalButton(-2, pink = selected)
+                elevation = 0f
+                setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                includeFontPadding = false
+                setPadding(dp(22), 0, dp(22), 0)
+                isClickable = true; isFocusable = true
+                contentDescription = "Quality $labelText"
+                setOnClickListener {
+                    qualityFilter = if (selected) null else labelText
+                    settingsOpen = false; requestsOpen = false
+                    renderQuality(); renderTabs(); renderChips()
+                    updateNavSelection(); renderContent()
+                    scrollRef?.post { scrollRef?.smoothScrollTo(0, 0) }
+                }
+            }
+            // v1.68 v21: three pills fill the row (8K wider),
+            // real gaps so neumorphic shadows never overlap.
+            row.addView(chip, LinearLayout.LayoutParams(
+                0, dp(44), if (labelText == "8K Ultra HD") 1.6f else 1f
+            ).apply { marginEnd = if (labelText == "8K Ultra HD") 0 else dp(2) })
+        }
+    }
+
     private fun renderChips() {
+        renderQuality()
         val row = chipsRow ?: return
         row.removeAllViews()
         val labels = CATEGORIES
@@ -1299,12 +2723,15 @@ class MainActivity : Activity() {
                 textSize = 14f
                 setTypeface(typeface, Typeface.BOLD)
                 gravity = Gravity.CENTER
-                setTextColor(if (selected) INK else Color.WHITE)
-                background = if (selected) rounded(Color.WHITE, 20)
-                else liquidGlass(20)
-                elevation = dp(3).toFloat()
+                setTextColor(Color.WHITE)
+                // v1.68 v21: the one AMOLED — section chip,
+                // true-black with pink rim when unselected.
+                background = charcoalButton(-2, pink = selected,
+                    black = labelText == "AMOLED" && !selected)
+                elevation = 0f
+                setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                 includeFontPadding = false
-                setPadding(dp(18), 0, dp(18), 0)
+                setPadding(dp(22), 0, dp(22), 0)
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
@@ -1314,17 +2741,30 @@ class MainActivity : Activity() {
                     openCategory(labelText)
                 }
             }
+            // v1.66 preview v19: same fix as the tabs — no
+            // negative margins. Box 44dp for a ~34dp face; the
+            // 5dp reserve on each side is real gap now, so the
+            // neumorphic shadow around every chip is full and
+            // unclipped, text reads whole.
             row.addView(chip, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)
-            ).apply { marginEnd = dp(9) })
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)
+            ).apply {
+                marginEnd = dp(2)
+            })
         }
     }
 
     private fun renderContent() {
         val box = gridBox ?: return
         if (previewing) return
+        synchronized(pendingThumbs) { pendingThumbs.clear() }
+        deferredSections.clear()
+        masonryPending = emptyList(); masonryIndex = 0
+        masonryLeft = null; masonryRight = null
         box.removeAllViews()
         when {
+            appStatsOpen -> buildAppStats(box)
+            requestsOpen -> buildRequests(box)
             settingsOpen -> buildSettings(box)
             searchQuery.isNotBlank() -> {
                 box.addView(pageHeader("Results", "\"${searchQuery.trim()}\"") { goHome(false) })
@@ -1345,12 +2785,12 @@ class MainActivity : Activity() {
             }
             homeTab == "Trending" -> {
                 box.addView(pageHeader("Trending", "Newest wallpapers first") { goHome(false) })
-                buildMasonry(box, displayItems().sortedByDescending { it.added },
+                buildMasonry(box, displayItems().filter { qualityMatches(it) }.sortedByDescending { it.added },
                     "No wallpapers yet.")
             }
             homeTab == "Popular" -> {
                 box.addView(pageHeader("Popular", "Your favorites and featured first") { goHome(false) })
-                val allItems = displayItems()
+                val allItems = displayItems().filter { qualityMatches(it) }
                 val featuredItem = onlineItems.firstOrNull()
                 val popular = allItems.sortedWith(
                     compareByDescending<WallpaperItem> { it.favId in favorites }
@@ -1368,25 +2808,31 @@ class MainActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(20), dp(10), dp(20), dp(14))
+            setPadding(dp(20), dp(12), dp(20), dp(14))
         }
         val back = iconCircleButton(
             IconKind.BACK, 42, tealGlassCircle(), "Back to sections"
         ) { onBack() }
-        row.addView(back, LinearLayout.LayoutParams(dp(42), dp(42)))
+        back.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+        row.clipChildren = false; row.clipToPadding = false
+        row.addView(back, LinearLayout.LayoutParams(dp(55), dp(55)).apply {
+            marginStart = dp(-6); topMargin = dp(-6); bottomMargin = dp(-7)
+        })
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(label(title, 26f, Color.WHITE, bold = true))
         texts.addView(label(subtitle, 13.5f, MUTED))
         row.addView(texts, LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-        ).apply { marginStart = dp(14) })
+        ).apply { marginStart = dp(8) })
         return row
     }
 
     private fun buildSectionsHome(box: LinearLayout) {
-        val all = displayItems()
+        val all = displayItems().filter { qualityMatches(it) }
         if (all.isEmpty()) {
-            box.addView(label("No wallpapers yet — upload your first one.", 15f, MUTED).apply {
+            box.addView(label(
+                if (qualityFilter != null) "No $qualityFilter wallpapers yet — new ones are coming."
+                else "No wallpapers yet — upload your first one.", 15f, MUTED).apply {
                 gravity = Gravity.CENTER
                 setPadding(dp(20), dp(48), dp(20), dp(48))
             })
@@ -1396,24 +2842,31 @@ class MainActivity : Activity() {
         val latestHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(20), dp(24), dp(20), dp(14))
+            setPadding(dp(20), dp(22), dp(20), dp(12))
         }
-        latestHeader.addView(label("Latest Collections", 20f, Color.WHITE),
+        latestHeader.addView(label("Latest Collections", 20f, Color.WHITE, bold = true),
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        latestCountText = label("${all.size} items", 14f, MUTED)
+        latestCountText = label("${all.size} items", 13.5f, MUTED)
         latestHeader.addView(latestCountText)
         box.addView(latestHeader)
         val latest = all.sortedByDescending { it.added }.take(10)
         // Big rounded liquid-glass container wrapping the grid (photo).
-        val panelWrap = FrameLayout(this).apply { setPadding(dp(20), 0, dp(20), 0) }
+        val panelWrap = FrameLayout(this).apply {
+            clipChildren = false; clipToPadding = false
+            setPadding(dp(20), 0, dp(20), 0)
+        }
+        // Radius 42 = card radius 28 + 14 inset (concentric corners);
+        // no elevation — its shadow showed as a stray dark band/line
+        // beyond the bottom corners (circled 2026-12-28).
         val panel = FrameLayout(this).apply {
-            background = liquidGlassPanel(36)
-            clipRounded(this, 36)
-            elevation = dp(8).toFloat()
+            background = liquidGlassPanel(42)
+            clipRounded(this, 42)
+            elevation = 0f
         }
         val panelContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(14), dp(14), dp(2))
+            clipChildren = false; clipToPadding = false
+            setPadding(dp(14), dp(14), dp(14), dp(14))
         }
         panelContent.addView(buildUniformGrid(latest))
         panel.addView(panelContent, FrameLayout.LayoutParams(
@@ -1424,24 +2877,23 @@ class MainActivity : Activity() {
         ))
         box.addView(panelWrap)
 
-        var firstSection = true
-        for (category in CATEGORIES) {
-            val list = all.filter { it.category == category }
-            if (list.isEmpty()) continue
+        // v1.48 perf: first two sections build eagerly; the rest are
+        // placeholders (same height, so scroll position is stable)
+        // inflated when within two screens of the viewport. Before,
+        // home built ~185 cards / ~2000 views in one ScrollView and
+        // every card started a full-size download immediately.
+        // Rows cap at 16 cards; "See all" opens the full section.
+        fun sectionViews(category: String, list: List<WallpaperItem>): List<View> {
             val header = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(20), dp(26), dp(20), dp(12))
+                setPadding(dp(20), dp(24), dp(20), dp(12))
                 isClickable = true
                 isFocusable = true
                 setOnClickListener { openCategory(category) }
             }
-            if (firstSection) {
-                sectionsAnchor = header
-                firstSection = false
-            }
             val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            titles.addView(label(category, 23f, Color.WHITE, bold = true))
+            titles.addView(label(category, 22f, Color.WHITE, bold = true))
             titles.addView(label(
                 "${list.size} wallpaper" + if (list.size == 1) "" else "s", 13f, MUTED
             ))
@@ -1452,29 +2904,83 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            seeAll.addView(label("See all", 14.5f, ACCENT_LIGHT, bold = true))
+            seeAll.addView(label("See all", 14f, ACCENT_LIGHT, bold = true))
+            // v1.61 v13: chevron in its own neumorphic circle.
+            val seeAllChevron = FrameLayout(this).apply {
+                // v1.73 v28: sink with the header row when tapped.
+                isDuplicateParentStateEnabled = true
+                background = charcoalButton(-1)
+                elevation = 0f
+                setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                addView(
+                    IconView(this@MainActivity, IconKind.CHEVRON_RIGHT, Color.WHITE, strokeUnits = 2.3f),
+                    FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER)
+                )
+            }
+            seeAll.clipChildren = false; seeAll.clipToPadding = false
             seeAll.addView(
-                IconView(this, IconKind.CHEVRON_RIGHT, ACCENT_LIGHT, strokeUnits = 2.3f),
-                LinearLayout.LayoutParams(dp(17), dp(17)).apply { marginStart = dp(1) }
+                seeAllChevron,
+                LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                    marginStart = dp(2); topMargin = dp(-4); bottomMargin = dp(-4)
+                    marginEnd = dp(-4)
+                }
             )
             header.addView(seeAll)
-            box.addView(header)
 
             val rowScroll = HorizontalScrollView(this).apply {
                 isHorizontalScrollBarEnabled = false
                 clipToPadding = false
+                clipChildren = false
                 setPadding(dp(20), 0, dp(20), 0)
+                setOnScrollChangeListener { _, _, _, _, _ -> checkPendingThumbs() }
             }
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            for (item in list) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                clipChildren = false; clipToPadding = false
+            }
+            for (item in list.take(16)) {
                 row.addView(
                     buildCard(item, dp(150), dp(260)),
                     LinearLayout.LayoutParams(dp(150), dp(260)).apply { marginEnd = dp(12) }
                 )
             }
             rowScroll.addView(row)
-            box.addView(rowScroll)
+            return listOf(header, rowScroll)
         }
+
+        var sectionIndex = 0
+        for (category in CATEGORIES) {
+            val list = all.filter { it.category == category }
+            if (list.isEmpty()) continue
+            if (sectionIndex < 2) {
+                val views = sectionViews(category, list)
+                if (sectionIndex == 0) sectionsAnchor = views[0]
+                for (v in views) box.addView(v)
+            } else {
+                val placeholder = FrameLayout(this)
+                box.addView(placeholder, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(338)
+                ))
+                deferredSections.add(placeholder to {
+                    val parent = placeholder.parent as? ViewGroup
+                    val idx = parent?.indexOfChild(placeholder) ?: -1
+                    if (parent != null && idx >= 0) {
+                        parent.removeViewAt(idx)
+                        val container = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                        }
+                        for (v in sectionViews(category, list)) container.addView(v)
+                        parent.addView(container, idx, LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ))
+                        checkPendingThumbs(force = true)
+                    }
+                })
+            }
+            sectionIndex++
+        }
+        box.post { checkPendingThumbs(force = true) }
     }
 
     private fun buildFeaturedCard(item: WallpaperItem): View {
@@ -1490,7 +2996,7 @@ class MainActivity : Activity() {
         }
         val image = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            setBackgroundColor(0xFF24141F.toInt())
+            setBackgroundColor(0xFF26282B.toInt())
         }
         card.addView(image, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
@@ -1510,6 +3016,10 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginStart = dp(6) })
+        if (item.isAmoled) badges.addView(badgePill("AMOLED", black = true),
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(6) })
         badges.addView(badgePill(item.category, filled = false),
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1519,8 +3029,8 @@ class MainActivity : Activity() {
             Gravity.TOP or Gravity.START
         ).apply { topMargin = dp(12); marginStart = dp(12) })
         val heart = heartButton(item, 38, image) { renderContent() }
-        card.addView(heart, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP or Gravity.END).apply {
-            topMargin = dp(10); marginEnd = dp(10)
+        card.addView(heart, FrameLayout.LayoutParams(dp(49), dp(49), Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(7); marginEnd = dp(7)
         })
         val texts = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1530,7 +3040,7 @@ class MainActivity : Activity() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         })
-        texts.addView(label(metaLine(item) + " · Tap to preview", 13.5f, 0xFFE8CBD6.toInt()))
+        texts.addView(label(metaLine(item) + " · Tap to preview", 13.5f, 0xFFD8DBDE.toInt()))
         card.addView(texts, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
         ))
@@ -1544,14 +3054,20 @@ class MainActivity : Activity() {
     /** Reference 2-column grid: uniform portrait cards inside the
      *  glass container panel. */
     private fun buildUniformGrid(list: List<WallpaperItem>): View {
-        val holder = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val holder = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false; clipToPadding = false
+        }
         val screenW = resources.displayMetrics.widthPixels
         // Page padding 20x2 + panel padding 14x2 + 12 gap.
         val colW = (screenW - dp(40) - dp(28) - dp(12)) / 2
         val cardH = (colW * 1.42f).toInt()
         var i = 0
         while (i < list.size) {
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                clipChildren = false; clipToPadding = false
+            }
             row.addView(buildCard(list[i], colW, cardH),
                 LinearLayout.LayoutParams(colW, cardH).apply { marginEnd = dp(12) })
             if (i + 1 < list.size) {
@@ -1562,12 +3078,15 @@ class MainActivity : Activity() {
             }
             holder.addView(row, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) })
+            ).apply { bottomMargin = if (i + 2 < list.size) dp(12) else 0 })
             i += 2
         }
         return holder
     }
 
+    /** v1.48 perf: masonry builds 24 cards at a time and appends
+     *  more as the user scrolls (was: every card in the section /
+     *  Trending / Popular / search built + downloaded up front). */
     private fun buildMasonry(box: LinearLayout, list: List<WallpaperItem>, emptyMsg: String) {
         if (list.isEmpty()) {
             box.addView(label(emptyMsg, 15f, MUTED).apply {
@@ -1578,13 +3097,23 @@ class MainActivity : Activity() {
         }
         val holder = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            clipChildren = false; clipToPadding = false
             setPadding(dp(20), dp(2), dp(20), 0)
         }
         val screenW = resources.displayMetrics.widthPixels
         val colW = (screenW - dp(40) - dp(12)) / 2
-        val columns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val columns = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipChildren = false; clipToPadding = false
+        }
+        val left = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false; clipToPadding = false
+        }
+        val right = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false; clipToPadding = false
+        }
         columns.addView(left, LinearLayout.LayoutParams(colW, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             marginEnd = dp(12)
         })
@@ -1592,20 +3121,48 @@ class MainActivity : Activity() {
         holder.addView(columns)
         box.addView(holder)
 
-        var leftH = 0
-        var rightH = 0
-        list.forEachIndexed { index, item ->
+        masonryPending = list
+        masonryIndex = 0
+        masonryLeft = left
+        masonryRight = right
+        masonryColW = colW
+        masonryLeftH = 0
+        masonryRightH = 0
+        appendMasonryChunk()
+        box.post { checkPendingThumbs(force = true) }
+    }
+
+    private fun appendMasonryChunk() {
+        val left = masonryLeft ?: return
+        val right = masonryRight ?: return
+        val colW = masonryColW
+        val end = minOf(masonryIndex + 24, masonryPending.size)
+        while (masonryIndex < end) {
+            val index = masonryIndex
+            val item = masonryPending[index]
             val ratio = RATIOS[(index + (item.favId.hashCode() and 3)) % RATIOS.size]
             val cardH = (colW * ratio).toInt()
             val card = buildCard(item, colW, cardH)
             val lp = LinearLayout.LayoutParams(colW, cardH).apply { bottomMargin = dp(12) }
-            if (leftH <= rightH) {
+            if (masonryLeftH <= masonryRightH) {
                 left.addView(card, lp)
-                leftH += cardH + dp(12)
+                masonryLeftH += cardH + dp(12)
             } else {
                 right.addView(card, lp)
-                rightH += cardH + dp(12)
+                masonryRightH += cardH + dp(12)
             }
+            masonryIndex++
+        }
+    }
+
+    private fun maybeAppendMasonry() {
+        if (masonryIndex >= masonryPending.size || masonryLeft == null) return
+        val scroll = scrollRef ?: return
+        val content = if (scroll.childCount > 0) scroll.getChildAt(0) else return
+        val remaining = content.height - (scroll.scrollY + scroll.height)
+        if (remaining < scroll.height * 2) {
+            appendMasonryChunk()
+            checkPendingThumbs(force = true)
         }
     }
 
@@ -1619,7 +3176,7 @@ class MainActivity : Activity() {
         }
         val image = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            setBackgroundColor(0xFF0E3A36.toInt())
+            setBackgroundColor(0xFF26282B.toInt())
         }
         card.addView(image, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
@@ -1637,7 +3194,7 @@ class MainActivity : Activity() {
         ))
         val texts = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), 0, dp(14), dp(13))
+            setPadding(dp(14), 0, dp(14), dp(14))
         }
         texts.addView(label(item.title, 15.5f, Color.WHITE, bold = true).apply {
             maxLines = 1
@@ -1646,13 +3203,23 @@ class MainActivity : Activity() {
         val tagRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(5), 0, 0)
+            setPadding(0, dp(6), 0, 0)
         }
         tagRow.addView(label(item.badge.lowercase(Locale.US), 10.5f, Color.WHITE, bold = true).apply {
-            background = rounded(0xB3000000.toInt(), 6, 0x66FFFFFF)
-            setPadding(dp(6), dp(2), dp(6), dp(2))
+            background = charcoalButton(-2, pink = item.badge == "8K")
+            elevation = 0f
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            setPadding(dp(11), dp(7), dp(11), dp(7))
         })
-        tagRow.addView(label(item.category.lowercase(Locale.US), 12f, 0xFFB9D6D0.toInt()).apply {
+        if (item.isAmoled) tagRow.addView(label("AMOLED", 10.5f, Color.WHITE, bold = true).apply {
+            background = rounded(Color.BLACK, 999, ACCENT)
+            elevation = 0f
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            setPadding(dp(11), dp(7), dp(11), dp(7))
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(6) })
+        tagRow.addView(label(item.category.lowercase(Locale.US), 12f, 0xFFA8ADB3.toInt()).apply {
             setPadding(dp(7), 0, 0, 0)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -1666,15 +3233,15 @@ class MainActivity : Activity() {
             card.addView(badgePill("LIVE"), FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.START
-            ).apply { topMargin = dp(10); marginStart = dp(10) })
+            ).apply { topMargin = dp(12); marginStart = dp(12) })
         }
         // Heart top-right in a dark glass circle (photo).
         val heart = heartButton(item, 42, image) { renderContent() }
-        card.addView(heart, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP or Gravity.END).apply {
-            topMargin = dp(10); marginEnd = dp(10)
+        card.addView(heart, FrameLayout.LayoutParams(dp(55), dp(55), Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(8); marginEnd = dp(8)
         })
 
-        loadThumb(item, image, 600)
+        loadThumb(item, image, 600, blurView = heart)
         return card
     }
 
@@ -1685,25 +3252,29 @@ class MainActivity : Activity() {
      *  the gradient, so no backdrop capture is needed. */
     private fun liquidGlass(radiusDp: Int): Drawable = LiquidGlassDrawable(
         resources.displayMetrics.density, radiusDp,
-        intArrayOf(0x669FD8CC.toInt(), 0x595E9C8E.toInt(), 0x4D3E7A6E.toInt()),
-        0x73FFFFFF.toInt()
+        // v1.61: dark charcoal glass over the pink #84223C
+        // background (pale grey tint washed out on pink).
+        intArrayOf(0xB326282B.toInt(), 0xA61E2022.toInt(), 0x9917181A.toInt()),
+        0x73FFFFFF.toInt(),
+        fallbackColors = intArrayOf(
+            0xFF26282B.toInt(), 0xFF1E2022.toInt(), 0xFF17181A.toInt()
+        )
     )
 
     /** Grid container panel: translucent tint 30/25/20% + 40%-white rim
      *  over the gradient, cards crisp inside (photo). */
     private fun liquidGlassPanel(radiusDp: Int): Drawable = LiquidGlassDrawable(
         resources.displayMetrics.density, radiusDp,
-        intArrayOf(0x4D8FC4B8.toInt(), 0x405E9C8E.toInt(), 0x334E8578.toInt()),
-        0x66FFFFFF.toInt()
+        intArrayOf(0x9926282B.toInt(), 0x8C1E2022.toInt(), 0x8017181A.toInt()),
+        0x40FFFFFF.toInt(),
+        fallbackColors = intArrayOf(
+            0xFF26282B.toInt(), 0xFF1E2022.toInt(), 0xFF17181A.toInt()
+        )
     )
 
     /** Liquid-glass circle over gradient (search, header sparkle, page
      *  back, settings icon wraps): same translucent tint as chips. */
-    private fun tealGlassCircle(): Drawable = LiquidGlassDrawable(
-        resources.displayMetrics.density, -1,
-        intArrayOf(0x669FD8CC.toInt(), 0x595E9C8E.toInt(), 0x4D3E7A6E.toInt()),
-        0x73FFFFFF.toInt()
-    )
+    private fun tealGlassCircle(): Drawable = charcoalButton(-1)
 
     /** Dark liquid-glass circle (card hearts, unselected dock buttons):
      *  dark tint 35/30/25% over a REAL blurred backdrop when one is
@@ -1712,13 +3283,7 @@ class MainActivity : Activity() {
     private fun darkGlassCircle(
         backdropRoot: (() -> View?)? = null,
         backdrop: ((Canvas) -> Unit)? = null
-    ): Drawable = LiquidGlassDrawable(
-        resources.displayMetrics.density, -1,
-        intArrayOf(0x590A2422.toInt(), 0x4D0A2422.toInt(), 0x40081E1C.toInt()),
-        0x66FFFFFF.toInt(),
-        backdropRoot = backdropRoot, backdrop = backdrop,
-        fallbackColors = intArrayOf(0xFF2A5A50.toInt(), 0xFC1D4740.toInt(), 0xFA122F2A.toInt())
-    )
+    ): Drawable = charcoalButton(-1)
 
     /** Dock disc glass (v1.26): FILLED frosted dark-glass circle —
      *  strong dark fill (80/70/64% alpha) + bright rim + radial top
@@ -1734,29 +3299,16 @@ class MainActivity : Activity() {
         edgeWidthDp = 1.25f, circleSheen = true
     )
 
-    /** Dock pill glass: stadium, LIGHT frosted tint over the blurred
-     *  scrolling content behind it (gradient + scroll view), bright
-     *  rim + sheen — cards behind become color smears (photo).
-     *  v1.26: the old dark tint read flat solid dark over the teal
-     *  background; light frosted tint is what makes it read as
-     *  liquid glass and lets the dark discs sit on it. */
-    private fun dockGlass(): Drawable = LiquidGlassDrawable(
-        resources.displayMetrics.density, -2,
-        intArrayOf(0x59D9F2EC.toInt(), 0x4D9FD8CC.toInt(), 0x403E7A6E.toInt()),
-        0x99FFFFFF.toInt(), sheenAlpha = 0x40, edgeWidthDp = 1.25f,
-        backdropRoot = { screenRoot },
-        backdrop = { c ->
-            screenRoot?.let { root ->
-                root.background?.let { bg ->
-                    bg.setBounds(0, 0, root.width, root.height)
-                    bg.draw(c)
-                }
-            }
-            scrollRef?.draw(c)
-        },
-        // Fallback (no blur): frosted light-teal, still glassy —
-        // never flat solid dark.
-        fallbackColors = intArrayOf(0xE65E8F84.toInt(), 0xE64A7A70.toInt(), 0xE63A635B.toInt())
+    /** Dock pill glass (v1.39): UNIFORM dark teal glass, strong
+     *  tint, NO backdrop blur — backdrop variance made the dock
+     *  pale/washed on one side and dark on the other (circled
+     *  2026-12-28). Same dark teal everywhere, soft rim + sheen. */
+    private fun dockGlass(): Drawable = CharcoalDrawable(
+        resources.displayMetrics.density, -2, darker = true,
+        rimColor = 0xFF565B63.toInt(),
+        // v1.61 v13: dock pill itself neumorphic (was flat +
+        // downward elevation fighting the circles' shadows).
+        edgeShadow = true
     )
 
     /** Pink liquid-glass material for the selected dock pill: translucent
@@ -1772,7 +3324,7 @@ class MainActivity : Activity() {
                 setStroke(dp(1), 0x66FFFFFF)
             }
             clipRounded(this, 30)
-            elevation = dp(8).toFloat()
+            elevation = 0f // v1.61: no downward-only shadow
             if (android.os.Build.VERSION.SDK_INT >= 28) {
                 outlineAmbientShadowColor = ACCENT
                 outlineSpotShadowColor = ACCENT
@@ -1811,18 +3363,37 @@ class MainActivity : Activity() {
         return pill
     }
 
-    /** Dock: frosted liquid-glass pill holding five SEPARATED circles
-     *  (60dp, 9dp clear gaps — v1.13, Nviime: "icons still one on top
-     *  of the other"), all fully inside the pill. Selected tab white
-     *  filled, all others (center sparkle upload included) dark
-     *  glass circles with white outline icons. */
+    /** Selected dock tab (v1.35, Nviime's photo top dock): EXPANDED
+     *  lighter liquid-glass pill, white icon + label. */
+    private fun dockSelectedGlass(): Drawable = CharcoalDrawable(
+        resources.displayMetrics.density, -2, rimColor = 0xFF9BA0A8.toInt(),
+        halo = true
+    )
+
+    /** Unselected dock tab: icon inside its own charcoal circle
+     *  as before (v1.56, his correction — v1.55 left icons bare
+     *  on the pill), matte gradient + grey rim + strong shadow
+     *  around the full circle. Stadium radius so it morphs
+     *  cleanly into the selected pill during animation. */
+    private fun dockUnselectedGlass(): Drawable = CharcoalDrawable(
+        resources.displayMetrics.density, -2, halo = true
+    )
+
+    /** Dock v1.35 exactly like Nviime's top photo: wide frosted
+     *  liquid-glass stadium pill (backdrop blur), selected tab an
+     *  expanded lighter-glass pill with icon + label, unselected
+     *  perfect circles icon-only, separated gaps, everything fully
+     *  inside at every position. Switching animates widths.
+     *  Geometry by construction: dock width fixed for the screen;
+     *  expanded = dock - 2*pad - 4*gap - 4*circle, so the row
+     *  always sums exactly to the dock inner width — containment
+     *  holds at left edge, right edge and mid-animation (widths
+     *  interpolate, total constant). */
     private fun buildBottomNav(): View {
         val wrap = FrameLayout(this).apply {
             setPadding(0, 0, 0, dp(18))
             clipChildren = false
             clipToPadding = false
-            // Edge-to-edge: keep the dock the same 18dp above the
-            // navigation/gesture bar as before, not under it.
             setOnApplyWindowInsetsListener { v, insets ->
                 try {
                     @Suppress("DEPRECATION")
@@ -1832,29 +3403,51 @@ class MainActivity : Activity() {
                 insets
             }
         }
-        // Geometry by construction (v1.13): 60dp circles, 69dp step =
-        // 9dp clear gap between neighbours, NO overlap. Row 336dp,
-        // pill wraps it (+8dp each side = 352dp wide, 72dp tall).
-        // On narrow screens circle+gap shrink together (gap stays
-        // >= 6dp) so the pill keeps 12dp screen margins.
-        val maxPillW = resources.displayMetrics.widthPixels - dp(24)
-        var circleDp = 60
-        var gapDp = 9
-        while (circleDp * 5 + gapDp * 4 + 16 > maxPillW / resources.displayMetrics.density && circleDp > 48) {
-            circleDp -= 2
-            if (gapDp > 6) gapDp -= 1
-        }
-        val circleD = dp(circleDp)
-        val step = dp(circleDp + gapDp)
-        val rowW = circleD + step * 4
-        val pillW = rowW + dp(16)
-        val pillH = dp(circleDp + 12)
+        val density = resources.displayMetrics.density
+        val screenDp = resources.displayMetrics.widthPixels / density
+        // v1.38: 16dp screen margins, smaller circles/height, equal
+        // 8dp pad + gaps (v1.35 dock read too tall/full, circled).
+        // v1.39: dock sized to content, not screen — expanded pill
+        // snug around icon+label (was remainder of full-width dock,
+        // ~132dp with empty space, circles clustered right).
+        // v1.41: sixth tab (Live, Nviime's dotted-ring icon, preview
+        // approved 2026-12-29) — circles/gaps slightly smaller so
+        // 5 circles + expanded pill still fit with screen margins.
+        // v1.55: 5 tabs (Settings moved top-right); slightly larger
+        // circles/pill so the dock still spans like preview v3.
+        // Face geometry as v1.56; v1.57 boxes are face + halo
+        // reserve (15% of face diameter each side) so the bold
+        // shadow draws inside the box instead of being clipped.
+        // Box pad/gap shrink by the reserve, so dock width and
+        // face positions are unchanged; dock is 8dp taller so
+        // the halo clears the pill edge top/bottom (preview v9).
+        val facePadDp = when { screenDp < 340f -> 7f; screenDp < 390f -> 8f; else -> 8f }
+        val faceGapDp = when { screenDp < 340f -> 6f; screenDp < 390f -> 7f; else -> 8f }
+        val circleDp = when { screenDp < 340f -> 40f; screenDp < 390f -> 46f; else -> 50f }
+        val expandedDp = when { screenDp < 340f -> 100f; screenDp < 390f -> 112f; else -> 120f }
+        val reserveDp = circleDp * 0.15f
+        val padDp = facePadDp - reserveDp
+        val gapDp = faceGapDp - 2 * reserveDp
+        val circleBoxDp = circleDp + 2 * reserveDp
+        val expandedBoxDp = expandedDp + 2 * reserveDp
+        val dockWDp = 2 * padDp + 4 * gapDp + 4 * circleBoxDp + expandedBoxDp
+        val dockHDp = circleDp + 20f
+        navCirclePx = (circleBoxDp * density).toInt()
+        navExpandedPx = (expandedBoxDp * density).toInt()
+        navReservePx = (reserveDp * density).toInt()
+        val dockW = (dockWDp * density).toInt()
+        val dockH = (dockHDp * density).toInt()
+        val pad = (padDp * density).toInt()
+        val gap = (gapDp * density).toInt()
+        val circleD = navCirclePx
+
         val dock = FrameLayout(this).apply {
             background = dockGlass()
-            elevation = dp(18).toFloat()
+            elevation = 0f // v1.61: neumorphic pair instead
+            // v1.56: unclipped so each circle's full-perimeter
+            // shadow can spill into the gaps around it.
             clipChildren = false
             clipToPadding = false
-            // Stadium outline so the elevation shadow matches the pill.
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(v: View, outline: Outline) {
                     outline.setRoundRect(0, 0, v.width, v.height, v.height / 2f)
@@ -1862,114 +3455,270 @@ class MainActivity : Activity() {
             }
         }
         navDock = dock
+        navRow = null
+        dockFullW = dockW; dockFullH = dockH
+        dockPadPx = pad; dockGapPx = gap
+        dockCollapsed = false; dockCollapseF = 0f
+        dockCollapseAnimator?.cancel(); dockCollapseAnimator = null
+        dock.isClickable = true
+        dock.setOnClickListener { if (dockCollapsed) setDockCollapsed(false) }
         registerBlurView(dock)
 
-        fun navItem(kind: IconKind, desc: String, onClick: () -> Unit): FrameLayout {
-            val circleBtn = FrameLayout(this).apply {
-                background = dockGlassCircle()
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(pad, 0, pad, 0)
+            clipChildren = false
+            clipToPadding = false
+        }
+        navRow = row
+        dock.addView(row, FrameLayout.LayoutParams(dockW, dockH))
+
+        fun navItem(kind: IconKind, desc: String, onClick: () -> Unit): NavItem {
+            val box = FrameLayout(this).apply {
+                background = dockUnselectedGlass()
+                // BlurMaskFilter halo needs a software layer.
+                setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                 elevation = 0f
                 isClickable = true
                 isFocusable = true
                 contentDescription = desc
-                setOnClickListener { onClick() }
+                clipChildren = false
+                clipToPadding = false
+                setOnClickListener {
+                    if (dockCollapsed) setDockCollapsed(false) else onClick()
+                }
             }
             val icon = IconView(this, kind, Color.WHITE, strokeUnits = 1.8f)
-            circleBtn.addView(icon, FrameLayout.LayoutParams(dp(27), dp(27), Gravity.CENTER))
-            circleBtn.tag = Pair(circleBtn, icon)
-            return circleBtn
+            box.addView(icon, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER_VERTICAL))
+            val text = label(desc, 13.5f, Color.WHITE, bold = true).apply {
+                alpha = 0f
+                maxLines = 1
+                includeFontPadding = false
+            }
+            box.addView(text, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_VERTICAL
+            ))
+            return NavItem(box, icon, text)
         }
 
         val home = navItem(IconKind.HOME, "Home") { goHome(scrollToSections = false) }
-        navHomeBox = home
+        navHomeBox = home.box
         val sections = navItem(IconKind.COMPASS, "Sections") { goHome(scrollToSections = true) }
-        navSectionsBox = sections
-        val fav = navItem(IconKind.HEART, "Favorites") {
+        navSectionsBox = sections.box
+        val live = navItem(IconKind.LIVE, "Live") {
+            val wasSearching = searchQuery.isNotBlank()
+            searchQuery = ""
+            if (wasSearching) buildGallery()
+            openCategory("Live")
+        }
+        navLiveBox = live.box
+        val upload = navItem(IconKind.CROWN, "Upload") { pickImage() }
+        val fav = navItem(IconKind.HEART_ECG, "Favorites") {
             val wasSearching = searchQuery.isNotBlank()
             searchQuery = ""
             if (wasSearching) buildGallery()
             openCategory("Favorites")
         }
-        navFavBox = fav
-        val settings = navItem(IconKind.PERSON, "Settings") { openSettings() }
-        navSettingsBox = settings
+        navFavBox = fav.box
+        navSettingsBox = null
 
-        // Center sparkle upload: same dark liquid-glass circle and
-        // white outline icon as the other dock icons (v1.16, Nviime:
-        // "Remove the color on the icon I circle make it like the
-        // rest of the icons" — no pastel gradient).
-        val upload = navItem(IconKind.SPARKLE, "Upload wallpaper") { pickImage() }
-
-        // Circles fully inside the pill: 8dp side padding, vertically
-        // centered (6dp top/bottom), clear gaps between neighbours.
-        val startX = dp(8)
-        val y = (pillH - circleD) / 2
-        fun place(view: View, index: Int) {
-            dock.addView(view, FrameLayout.LayoutParams(circleD, circleD).apply {
-                leftMargin = startX + step * index
-                topMargin = y
+        navItems = listOf(home, sections, live, upload, fav)
+        navItems.forEachIndexed { i, item ->
+            row.addView(item.box, LinearLayout.LayoutParams(circleD, circleD).apply {
+                if (i > 0) marginStart = gap
             })
+            layoutNavItem(item, circleD)
         }
-        place(home, 0)
-        place(sections, 1)
-        place(upload, 2)
-        place(fav, 3)
-        place(settings, 4)
+        navSelectedIndex = -1
 
         wrap.addView(dock, FrameLayout.LayoutParams(
-            pillW, pillH, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        ))
+            dockW, dockH, Gravity.BOTTOM or Gravity.START
+        ).apply {
+            leftMargin = max((resources.displayMetrics.widthPixels - dockW) / 2, 0)
+        })
         return wrap
     }
 
-    private fun paintNavItem(box: FrameLayout?, selected: Boolean) {
-        @Suppress("UNCHECKED_CAST")
-        val pair = box?.tag as? Pair<FrameLayout, IconView> ?: return
-        pair.first.background = if (selected) circle(Color.WHITE, 0xCCFFFFFF.toInt())
-        else dockGlassCircle()
-        pair.second.iconColor = if (selected) INK else Color.WHITE
+    /** v1.52: animate dock between full pill (f=0) and selected-
+     *  only circle at bottom-left (f=1); Request pill fades/slides
+     *  away with it (his pick: Request hides too). */
+    private fun setDockCollapsed(collapsed: Boolean) {
+        if (navDock == null || navItems.isEmpty()) { dockCollapsed = collapsed; return }
+        if (collapsed == dockCollapsed && dockCollapseAnimator == null) return
+        // v1.53: collapse owns tab widths while it runs.
+        navAnimator?.cancel(); navAnimator = null
+        dockCollapsed = collapsed
+        val from = dockCollapseF
+        val to = if (collapsed) 1f else 0f
+        dockCollapseAnimator?.cancel()
+        if (from == to) { applyDockCollapse(to); return }
+        dockCollapseAnimator = ValueAnimator.ofFloat(from, to).apply {
+            duration = 300
+            interpolator = DecelerateInterpolator(1.6f)
+            addUpdateListener { applyDockCollapse(it.animatedValue as Float) }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(a: android.animation.Animator) {
+                    dockCollapseAnimator = null
+                }
+            })
+            start()
+        }
     }
 
-    /** Slot index: 0 home, 1 compass, 3 heart, 4 person. */
+    private fun applyDockCollapse(f: Float) {
+        dockCollapseF = f
+        val dock = navDock ?: return
+        val selected = if (navSelectedIndex in navItems.indices) navSelectedIndex
+            else currentNavIndex()
+        fun lerp(a: Int, b: Int) = (a + (b - a) * f).toInt()
+        val collapsedW = navCirclePx + 2 * dockPadPx
+        val dockW = lerp(dockFullW, collapsedW)
+        val centerMargin = max((resources.displayMetrics.widthPixels - dockFullW) / 2, 0)
+        (dock.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            lp.width = dockW
+            lp.leftMargin = lerp(centerMargin, dp(18))
+            dock.layoutParams = lp
+        }
+        (navRow?.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            lp.width = dockW
+            navRow?.layoutParams = lp
+        }
+        navItems.forEachIndexed { i, item ->
+            val lp = item.box.layoutParams as LinearLayout.LayoutParams
+            if (i == selected) {
+                lp.width = lerp(navExpandedPx, navCirclePx)
+                lp.marginStart = if (i > 0) lerp(dockGapPx, 0) else 0
+                item.box.alpha = 1f
+                item.box.isClickable = true
+                item.box.visibility = View.VISIBLE
+            } else {
+                lp.width = lerp(navCirclePx, 0)
+                lp.marginStart = if (i > 0) lerp(dockGapPx, 0) else 0
+                item.box.alpha = 1f - f
+                item.box.isClickable = f < 0.5f
+                item.box.visibility = if (f >= 0.99f) View.GONE else View.VISIBLE
+            }
+            item.box.layoutParams = lp
+            layoutNavItem(item, max(lp.width, 0))
+        }
+        requestFab?.let { fab ->
+            fab.alpha = 1f - f
+            fab.translationY = dp(28) * f
+            fab.visibility = if (f >= 0.99f) View.GONE else View.VISIBLE
+            fab.isClickable = f < 0.5f
+        }
+        dock.invalidate()
+    }
+
+    /** Position icon/label inside a tab of the given width: icon
+     *  centered when collapsed (circle), slides left + label fades
+     *  in as it expands to the selected pill. */
+    private fun layoutNavItem(item: NavItem, widthPx: Int) {
+        val iconSize = dp(24)
+        val range = max(navExpandedPx - navCirclePx, 1)
+        val f = ((widthPx - navCirclePx).toFloat() / range).coerceIn(0f, 1f)
+        val collapsedX = (navCirclePx - iconSize) / 2
+        val expandedX = navReservePx + dp(14)
+        val iconX = (collapsedX + (expandedX - collapsedX) * f).toInt()
+        (item.icon.layoutParams as FrameLayout.LayoutParams).leftMargin = iconX
+        (item.text.layoutParams as FrameLayout.LayoutParams).leftMargin = iconX + iconSize + dp(6)
+        item.text.alpha = f
+        item.box.requestLayout()
+    }
+
+    private fun applyNavWidths(widths: IntArray, selected: Int) {
+        navItems.forEachIndexed { i, item ->
+            val lp = item.box.layoutParams as LinearLayout.LayoutParams
+            lp.width = widths[i]
+            item.box.layoutParams = lp
+            val selGlass = i == selected || widths[i] > navCirclePx + dp(4)
+            if (item.box.tag != selGlass) {
+                item.box.tag = selGlass
+                item.box.background = if (selGlass) dockSelectedGlass() else dockUnselectedGlass()
+            }
+            item.icon.iconColor = Color.WHITE
+            layoutNavItem(item, widths[i])
+        }
+    }
+
+    /** Slot index: 0 home, 1 sections, 2 live, 3 upload (action,
+     *  never selected), 4 favorites. Settings lives top-right
+     *  (v1.55), so Settings/Requests keep Home selected in dock. */
     private fun currentNavIndex(): Int = when {
-        settingsOpen -> 4
-        selectedCategory == "Favorites" -> 3
+        settingsOpen || requestsOpen || appStatsOpen -> 0
+        selectedCategory == "Favorites" -> 4
+        selectedCategory == "Live" -> 2
         searchQuery.isNotBlank() || selectedCategory != null || dockBrowse -> 1
         else -> 0
     }
 
     private fun updateNavSelection() {
         val index = currentNavIndex()
-        paintNavItem(navHomeBox, index == 0)
-        paintNavItem(navSectionsBox, index == 1)
-        paintNavItem(navFavBox, index == 3)
-        paintNavItem(navSettingsBox, index == 4)
+        if (navItems.isNotEmpty() && index != navSelectedIndex) {
+            // v1.53: tab change while collapsed/collapsing — snap the
+            // dock fully open first so the collapse animator and the
+            // tab-width animator never fight over the same widths.
+            if (dockCollapsed || dockCollapseF > 0f) {
+                dockCollapseAnimator?.cancel()
+                dockCollapseAnimator = null
+                dockCollapsed = false
+                applyDockCollapse(0f)
+            }
+            val from = IntArray(navItems.size) { navItems[it].box.layoutParams.width }
+            val to = IntArray(navItems.size) {
+                if (it == index) navExpandedPx else navCirclePx
+            }
+            navSelectedIndex = index
+            navAnimator?.cancel()
+            if (from.all { it == navCirclePx }) {
+                // First paint: set instantly, no animation.
+                applyNavWidths(to, index)
+            } else {
+                navAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 340
+                    interpolator = DecelerateInterpolator(1.6f)
+                    addUpdateListener { anim ->
+                        val t = anim.animatedValue as Float
+                        val widths = IntArray(navItems.size) {
+                            (from[it] + (to[it] - from[it]) * t).toInt()
+                        }
+                        applyNavWidths(widths, index)
+                    }
+                    start()
+                }
+            }
+        }
         renderTabs()
     }
 
     // ---------- settings ----------
 
     private fun openSettings() {
-        val wasSearching = searchQuery.isNotBlank()
         searchQuery = ""
         settingsOpen = true
-        if (wasSearching) {
-            buildGallery()
-        } else {
-            renderChips()
-            updateNavSelection()
-            renderContent()
-        }
+        requestsOpen = false
+        appStatsOpen = false
+        // Rebuild so the home header/tabs/chips are gone in Settings.
+        buildGallery()
         scrollRef?.post { scrollRef?.smoothScrollTo(0, 0) }
     }
 
     private fun settingRow(
-        kind: IconKind?, title: String, subtitle: String, onClick: (() -> Unit)?
+        kind: IconKind?, title: String, subtitle: String, onClick: (() -> Unit)?,
+        grouped: Boolean = false
     ): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = liquidGlass(22)
-            setPadding(dp(18), dp(16), dp(18), dp(16))
+            // Grouped rows (v1.47) sit inside one liquid-glass card,
+            // so they carry no card background of their own and no
+            // divider lines between them. Icons unchanged.
+            if (!grouped) background = liquidGlass(22)
+            if (grouped) setPadding(dp(18), dp(12), dp(18), dp(12))
+            else setPadding(dp(18), dp(16), dp(18), dp(16))
             if (onClick != null) {
                 isClickable = true
                 isFocusable = true
@@ -1978,14 +3727,19 @@ class MainActivity : Activity() {
         }
         if (kind != null) {
             val iconWrap = FrameLayout(this).apply {
+                // v1.73 v28: sink with the settings row when tapped.
+                isDuplicateParentStateEnabled = true
                 background = tealGlassCircle()
+                setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                 addView(
                     IconView(this@MainActivity, kind, ACCENT_LIGHT),
                     FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
                 )
             }
-            row.addView(iconWrap, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
-                marginEnd = dp(14)
+            row.clipChildren = false; row.clipToPadding = false
+            row.addView(iconWrap, LinearLayout.LayoutParams(dp(57), dp(57)).apply {
+                marginStart = dp(-7); marginEnd = dp(7)
+                topMargin = dp(-7); bottomMargin = dp(-6)
             })
         }
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1995,21 +3749,65 @@ class MainActivity : Activity() {
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
         ))
         if (onClick != null) {
+            // v1.61 v13: chevron in its own neumorphic circle.
+            val chevronCircle = FrameLayout(this).apply {
+                // v1.73 v28: sink with the settings row when tapped.
+                isDuplicateParentStateEnabled = true
+                background = charcoalButton(-1)
+                elevation = 0f
+                setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                addView(
+                    IconView(this@MainActivity, IconKind.CHEVRON_RIGHT, Color.WHITE),
+                    FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER)
+                )
+            }
+            row.clipChildren = false; row.clipToPadding = false
             row.addView(
-                IconView(this, IconKind.CHEVRON_RIGHT, MUTED),
-                LinearLayout.LayoutParams(dp(20), dp(20))
+                chevronCircle,
+                LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                    marginStart = dp(6); marginEnd = dp(-5)
+                    topMargin = dp(-4); bottomMargin = dp(-4)
+                }
             )
         }
         return row
     }
 
-    /** Emblem logo view (app icon), circle-clipped, for Settings. */
-    private fun emblemView(sizeDp: Int): ImageView = ImageView(this).apply {
-        try {
-            setImageDrawable(packageManager.getApplicationIcon(packageName))
-        } catch (e: Exception) {
-            setBackgroundColor(ACCENT)
+    /** One liquid-glass card holding a section's rows stacked inside
+     *  (v1.47, preview v2 approved "Exactly"): same liquid glass as
+     *  the rows had, no divider lines, icons unchanged. */
+    private fun settingGroup(rows: List<View>): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = liquidGlass(24)
+            setPadding(0, dp(6), 0, dp(6))
+            clipChildren = false; clipToPadding = false
         }
+        for (row in rows) {
+            card.addView(row, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+        }
+        return card
+    }
+
+    private var logoBitmap: Bitmap? = null
+
+    /** Just the logo emblem itself (v1.33, Nviime: "Where I circle I
+     *  need just my logo not the app icon") — circular-cropped asset,
+     *  no square app-icon background/corners. Launcher icon unchanged. */
+    private fun logoEmblemBitmap(): Bitmap? {
+        logoBitmap?.let { return it }
+        return try {
+            assets.open("logo-emblem.png").use { BitmapFactory.decodeStream(it) }
+                ?.also { logoBitmap = it }
+        } catch (e: Exception) { null }
+    }
+
+    /** Emblem logo view (just the logo), circle-clipped, for Settings. */
+    private fun emblemView(sizeDp: Int): ImageView = ImageView(this).apply {
+        logoEmblemBitmap()?.let { setImageBitmap(it) } ?: setBackgroundColor(ACCENT)
         scaleType = ImageView.ScaleType.CENTER_CROP
         clipRounded(this, sizeDp / 2)
         contentDescription = "Nviime Walls logo"
@@ -2029,10 +3827,41 @@ class MainActivity : Activity() {
             setPadding(dp(4), dp(10), 0, dp(10))
         }
 
+    /** Settings top row (v1.46): back arrow + Settings/Nviime Walls
+     *  at the top-left where the home logo was, emblem logo at the
+     *  top-right where the sparkle/refresh circle was. */
+    private fun settingsHeader(
+        title: String = "Settings", subtitle: String = "Nviime Walls",
+        onBack: () -> Unit = { goHome(false) }
+    ): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(40), dp(20), dp(14))
+        }
+        val back = iconCircleButton(
+            IconKind.BACK, 42, tealGlassCircle(), "Back"
+        ) { onBack() }
+        back.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+        row.clipChildren = false; row.clipToPadding = false
+        row.addView(back, LinearLayout.LayoutParams(dp(55), dp(55)).apply {
+            marginStart = dp(-6); topMargin = dp(-6); bottomMargin = dp(-7)
+        })
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(label(title, 26f, Color.WHITE, bold = true))
+        texts.addView(label(subtitle, 13.5f, MUTED))
+        row.addView(texts, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginStart = dp(8) })
+        row.addView(emblemView(48), LinearLayout.LayoutParams(dp(48), dp(48)))
+        return row
+    }
+
     private fun buildSettings(box: LinearLayout) {
-        box.addView(pageHeader("Settings", "Nviime Walls") { goHome(false) })
+        box.addView(settingsHeader())
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            clipChildren = false; clipToPadding = false
             setPadding(dp(20), dp(4), dp(20), 0)
         }
         val statusLine = when {
@@ -2059,11 +3888,11 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(0, dp(14), 0, 0)
         })
-        hero.addView(label("Version 1.30", 14f, CYAN, bold = true).apply {
+        hero.addView(label("Version ${installedVersionName()}", 14f, CYAN, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(4), 0, 0)
         })
-        hero.addView(label("HD & 4K wallpapers · Live wallpapers", 13.5f, MUTED).apply {
+        hero.addView(label("HD · 4K · 8K · AMOLED wallpapers", 13.5f, MUTED).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(4), 0, 0)
         })
@@ -2092,34 +3921,473 @@ class MainActivity : Activity() {
         })
         addRow(devCard, bottomDp = 6)
 
-        // Social / dev links.
-        col.addView(settingsSectionLabel("CONNECT"))
-        addRow(settingRow(IconKind.GITHUB, "GitHub", "github.com/Nviime/nviime-walls") {
-            openUrl("https://github.com/Nviime/nviime-walls")
-        })
-        addRow(settingRow(IconKind.TELEGRAM, "Telegram", "@Nviime") {
-            openUrl("https://t.me/Nviime")
-        })
-        addRow(settingRow(IconKind.YOUTUBE, "YouTube", "@clemsfrias") {
-            openUrl("https://www.youtube.com/@clemsfrias")
-        })
-        addRow(settingRow(IconKind.TIKTOK, "TikTok", "@3nvime") {
-            openUrl("https://www.tiktok.com/@3nvime")
-        }, bottomDp = 6)
+        // Owner-only wallpaper requests (v1.51, preview approved).
+        col.addView(settingsSectionLabel("OWNER"))
+        addRow(settingGroup(listOf(
+            settingRow(IconKind.SEND, "Wallpaper requests",
+                "Owner only · see what people asked for", {
+                    openRequests()
+                }, grouped = true),
+            settingRow(IconKind.EYE, "App stats",
+                "Owner only · installs and active devices", {
+                    openAppStats()
+                }, grouped = true)
+        )), bottomDp = 6)
 
-        // Gallery settings (existing functions, kept).
+        // Social / dev links: one grouped card (v1.47), renamed
+        // CONNECT -> SOCIAL, no divider lines, icons unchanged.
+        col.addView(settingsSectionLabel("SOCIAL"))
+        addRow(settingGroup(listOf(
+            settingRow(IconKind.GITHUB, "GitHub", "github.com/Nviime/nviime-walls", {
+                openUrl("https://github.com/Nviime/nviime-walls")
+            }, grouped = true),
+            settingRow(IconKind.TELEGRAM, "Telegram", "@Nviime", {
+                openUrl("https://t.me/Nviime")
+            }, grouped = true),
+            settingRow(IconKind.YOUTUBE, "YouTube", "@nviime", {
+                openUrl("https://www.youtube.com/@nviime")
+            }, grouped = true),
+            settingRow(IconKind.TIKTOK, "TikTok", "@nviime", {
+                openUrl("https://www.tiktok.com/@nviime")
+            }, grouped = true),
+            settingRow(IconKind.INSTAGRAM, "Instagram", "@nviimi", {
+                openUrl("https://www.instagram.com/nviimi")
+            }, grouped = true),
+            settingRow(IconKind.X, "X", "@zplit", {
+                openUrl("https://x.com/zplit")
+            }, grouped = true)
+        )), bottomDp = 6)
+
+        // Gallery settings (existing functions, kept): one grouped card.
         col.addView(settingsSectionLabel("GALLERY"))
-        addRow(settingRow(IconKind.IMAGE, "Online gallery", statusLine, null))
-        addRow(settingRow(IconKind.REFRESH, "Refresh gallery", "Fetch the latest wallpapers") {
-            toast("Refreshing gallery…")
-            fetchOnline()
-        })
-        addRow(settingRow(IconKind.DOWNLOAD, "Import from link", "Add a wallpaper from a direct image URL") {
-            importFromLinkDialog()
-        }, bottomDp = 6)
+        addRow(settingGroup(listOf(
+            settingRow(IconKind.IMAGE, "Online gallery", statusLine, null, grouped = true),
+            settingRow(IconKind.REFRESH, "Refresh gallery", "Fetch the latest wallpapers", {
+                toast("Refreshing gallery…")
+                fetchOnline()
+            }, grouped = true),
+            settingRow(IconKind.DOWNLOAD, "Import from link", "Add a wallpaper from a direct image URL", {
+                importFromLinkDialog()
+            }, grouped = true)
+        )), bottomDp = 6)
 
         col.addView(settingsSectionLabel("ABOUT"))
-        addRow(settingRow(IconKind.GRID, "About", "Nviime Walls v1.30 · HD & 4K wallpapers, shared online", null))
+        addRow(settingGroup(listOf(
+            settingRow(
+                IconKind.DOWNLOAD, "Check for updates",
+                "Current version v${installedVersionName()} · tap to check",
+                { checkForUpdates(manual = true) }, grouped = true
+            ),
+            settingRow(
+                IconKind.GRID, "About",
+                "Nviime Walls v${installedVersionName()} · HD, 4K, 8K & AMOLED wallpapers, shared online",
+                null, grouped = true
+            )
+        )))
+        box.addView(col)
+    }
+
+    // ---------- owner requests (v1.51) ----------
+
+    private fun openRequests() {
+        requestsOpen = true
+        renderContent()
+        scrollRef?.post { scrollRef?.smoothScrollTo(0, 0) }
+        fetchRequests()
+    }
+
+    private fun closeRequests() {
+        requestsOpen = false
+        appStatsOpen = false
+        renderContent()
+        scrollRef?.post { scrollRef?.smoothScrollTo(0, 0) }
+    }
+
+    private fun fetchRequests() {
+        if (requestsLoading) return
+        requestsLoading = true
+        requestsError = null
+        if (requestsOpen) renderContent()
+        Thread {
+            try {
+                val list = Backend.fetchRequests()
+                runOnUiThread {
+                    wallpaperRequests = list
+                    requestsLoading = false
+                    requestsError = null
+                    if (requestsOpen && !previewing) renderContent()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    requestsLoading = false
+                    requestsError = e.message ?: "Couldn't load requests"
+                    if (requestsOpen && !previewing) renderContent()
+                }
+            }
+        }.start()
+    }
+
+    /** Requests view exactly like the approved preview: back +
+     *  Requests/Settings · Owner only + emblem, summary glass card
+     *  with pink "N new" pill, LATEST REQUESTS, then one liquid-
+     *  glass card per request (pink category pill, date top-right,
+     *  description, style). Dock stays Settings-selected. */
+    private fun buildRequests(box: LinearLayout) {
+        box.addView(settingsHeader("Requests", "Settings · Owner only") {
+            closeRequests()
+        })
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false; clipToPadding = false
+            setPadding(dp(20), dp(4), dp(20), 0)
+        }
+        fun addCard(card: View, bottomDp: Int = 14) {
+            col.addView(card, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(bottomDp) })
+        }
+        val list = wallpaperRequests
+        val newCount = list?.count { it.status.equals("new", ignoreCase = true) } ?: 0
+
+        val summary = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = liquidGlassPanel(24)
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+            isClickable = true; isFocusable = true
+            contentDescription = "Refresh wallpaper requests"
+            setOnClickListener { fetchRequests() }
+        }
+        val summaryTexts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        summaryTexts.addView(label("Wallpaper requests", 21f, Color.WHITE, bold = true))
+        summaryTexts.addView(label(
+            "New requests from the floating\n+ Request button in the app",
+            14f, MUTED
+        ).apply { setPadding(0, dp(5), 0, 0); setLineSpacing(0f, 1.15f) })
+        summary.addView(summaryTexts, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginEnd = dp(12) })
+        summary.addView(label(
+            when {
+                requestsLoading && list == null -> "…"
+                requestsError != null && list == null -> "Retry"
+                else -> "$newCount new"
+            }, 15f, Color.WHITE, bold = true
+        ).apply {
+            background = rounded(ACCENT, 20, 0x66FFFFFF.toInt())
+            setPadding(dp(16), dp(9), dp(16), dp(9))
+        })
+        addCard(summary, bottomDp = 6)
+
+        col.addView(label("LATEST REQUESTS", 13f, ACCENT_LIGHT, bold = true).apply {
+            letterSpacing = 0.14f
+            setPadding(dp(4), dp(14), 0, dp(12))
+        })
+
+        fun stateCard(title: String, subtitle: String, retry: Boolean = false): View =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = liquidGlass(24)
+                setPadding(dp(20), dp(18), dp(20), dp(18))
+                if (retry) {
+                    isClickable = true; isFocusable = true
+                    setOnClickListener { fetchRequests() }
+                }
+                addView(label(title, 16.5f, Color.WHITE, bold = true))
+                addView(label(subtitle, 14f, MUTED).apply {
+                    setPadding(0, dp(5), 0, 0); setLineSpacing(0f, 1.15f)
+                })
+            }
+
+        when {
+            requestsLoading && list == null ->
+                addCard(stateCard("Loading requests…",
+                    "Fetching the latest wallpaper requests."))
+            requestsError != null && list == null ->
+                addCard(stateCard("Couldn't load requests",
+                    "Check your connection and tap here to try again.",
+                    retry = true))
+            list.isNullOrEmpty() ->
+                addCard(stateCard("No requests yet",
+                    "When someone taps + Request in the app, it will show here."))
+            else -> {
+                val fmt = SimpleDateFormat("MMM d, yyyy · h:mm a", Locale.US)
+                for (req in list) {
+                    val card = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = liquidGlass(24)
+                        setPadding(dp(18), dp(16), dp(18), dp(16))
+                    }
+                    val top = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    top.addView(label(req.category, 14f, Color.WHITE, bold = true).apply {
+                        background = rounded(ACCENT, 18, 0x66FFFFFF.toInt())
+                        setPadding(dp(14), dp(7), dp(14), dp(7))
+                    })
+                    top.addView(View(this), LinearLayout.LayoutParams(
+                        0, 1, 1f
+                    ))
+                    top.addView(label(
+                        if (req.created > 0) fmt.format(Date(req.created)) else "",
+                        13f, MUTED
+                    ))
+                    card.addView(top)
+                    card.addView(label(req.description, 16.5f, Color.WHITE).apply {
+                        setPadding(0, dp(12), 0, 0)
+                        setLineSpacing(0f, 1.18f)
+                    })
+                    val styleLine = when {
+                        req.style.isNotBlank() &&
+                            !req.status.equals("new", ignoreCase = true) ->
+                            "Style: ${req.style} · ${req.status}"
+                        req.style.isNotBlank() -> "Style: ${req.style}"
+                        !req.status.equals("new", ignoreCase = true) -> req.status
+                        else -> ""
+                    }
+                    if (styleLine.isNotBlank()) {
+                        card.addView(label(styleLine, 14f, ACCENT_LIGHT).apply {
+                            setPadding(0, dp(12), 0, 0)
+                        })
+                    }
+                    addCard(card)
+                }
+            }
+        }
+        box.addView(col)
+    }
+
+    // ---------- owner app stats (v1.74, preview v29 approved) ----------
+
+    private fun openAppStats() {
+        appStatsOpen = true
+        renderContent()
+        scrollRef?.post { scrollRef?.smoothScrollTo(0, 0) }
+        fetchAppStats()
+    }
+
+    private fun closeAppStats() {
+        appStatsOpen = false
+        renderContent()
+        scrollRef?.post { scrollRef?.smoothScrollTo(0, 0) }
+    }
+
+    private fun fetchAppStats() {
+        if (appStatsLoading) return
+        appStatsLoading = true
+        appStatsError = null
+        if (appStatsOpen) renderContent()
+        Thread {
+            try {
+                val stats = Backend.fetchAppStats()
+                runOnUiThread {
+                    appStats = stats
+                    appStatsLoading = false
+                    appStatsError = null
+                    if (appStatsOpen && !previewing) renderContent()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    appStatsLoading = false
+                    appStatsError = e.message ?: "Couldn't load app stats"
+                    if (appStatsOpen && !previewing) renderContent()
+                }
+            }
+        }.start()
+    }
+
+    /** App stats exactly like preview v29: back + App stats/
+     *  Settings · Owner only + emblem, TOTAL INSTALLS hero with
+     *  pink LIVE pill, ACTIVE DEVICES 24h/7d/30d boxes, APP
+     *  VERSIONS pink bars, Private by design card, bottom pill.
+     *  Same neumorphic cards/pills as v1.73, no divider lines,
+     *  no lines inside circles/pills. Tap hero to refresh. */
+    private fun buildAppStats(box: LinearLayout) {
+        box.addView(settingsHeader("App stats", "Settings · Owner only") {
+            closeAppStats()
+        })
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false; clipToPadding = false
+            setPadding(dp(20), dp(4), dp(20), 0)
+        }
+        fun addCard(card: View, bottomDp: Int = 14) {
+            col.addView(card, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(bottomDp) })
+        }
+        val stats = appStats
+        fun num(v: Long?): String = when {
+            v != null -> v.toString()
+            appStatsLoading -> "…"
+            else -> "—"
+        }
+
+        // Hero: total installs + LIVE pill.
+        val hero = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = liquidGlassPanel(28)
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+            isClickable = true; isFocusable = true
+            contentDescription = "Refresh app stats"
+            setOnClickListener { fetchAppStats() }
+        }
+        val heroTop = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        heroTop.addView(label("TOTAL INSTALLS", 13f, MUTED, bold = true).apply {
+            letterSpacing = 0.12f
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        heroTop.addView(label(
+            if (appStatsLoading && stats == null) "…" else "LIVE",
+            13f, Color.WHITE, bold = true
+        ).apply {
+            background = rounded(ACCENT, 20)
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+        })
+        hero.addView(heroTop)
+        hero.addView(label(num(stats?.total), 44f, Color.WHITE, bold = true).apply {
+            setPadding(0, dp(8), 0, 0)
+        })
+        hero.addView(label(
+            when {
+                appStatsError != null && stats == null ->
+                    "Couldn't load stats — tap here to try again"
+                appStatsLoading && stats == null -> "Counting installs…"
+                else -> "Phones that opened Nviime Walls"
+            }, 14f, MUTED
+        ).apply { setPadding(0, dp(6), 0, 0) })
+        addCard(hero, bottomDp = 6)
+
+        // Active devices: 24 hours / 7 days / 30 days.
+        col.addView(label("ACTIVE DEVICES", 13f, MUTED, bold = true).apply {
+            letterSpacing = 0.14f
+            setPadding(dp(4), dp(14), 0, dp(12))
+        })
+        val activeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipChildren = false; clipToPadding = false
+        }
+        val actives = listOf(
+            num(stats?.active24h) to "24 hours",
+            num(stats?.active7d) to "7 days",
+            num(stats?.active30d) to "30 days"
+        )
+        actives.forEachIndexed { i, (value, name) ->
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                background = liquidGlass(24)
+                setPadding(dp(8), dp(18), dp(8), dp(18))
+                addView(label(value, 28f, Color.WHITE, bold = true).apply {
+                    gravity = Gravity.CENTER
+                })
+                addView(label(name, 13.5f, MUTED).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(6), 0, 0)
+                })
+            }
+            activeRow.addView(cell, LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            ).apply {
+                if (i > 0) marginStart = dp(10)
+            })
+        }
+        addCard(activeRow, bottomDp = 6)
+
+        // App versions with pink bars.
+        col.addView(label("APP VERSIONS", 13f, MUTED, bold = true).apply {
+            letterSpacing = 0.14f
+            setPadding(dp(4), dp(14), 0, dp(12))
+        })
+        val versionsCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = liquidGlass(24)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            if (appStatsError != null && stats == null) {
+                isClickable = true; isFocusable = true
+                setOnClickListener { fetchAppStats() }
+            }
+        }
+        when {
+            appStatsLoading && stats == null ->
+                versionsCard.addView(label("Loading versions…", 15f, MUTED))
+            appStatsError != null && stats == null ->
+                versionsCard.addView(label(
+                    "Couldn't load versions — tap here to try again", 15f, MUTED
+                ))
+            stats == null || stats.versions.isEmpty() -> {
+                versionsCard.addView(label("No installs counted yet", 16.5f,
+                    Color.WHITE, bold = true))
+                versionsCard.addView(label(
+                    "Counting starts when phones open v${installedVersionName()}.",
+                    14f, MUTED
+                ).apply { setPadding(0, dp(5), 0, 0) })
+            }
+            else -> {
+                stats.versions.forEachIndexed { i, v ->
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        if (i > 0) setPadding(0, dp(16), 0, 0)
+                    }
+                    row.addView(label(v.label, 15.5f, Color.WHITE,
+                        bold = i == 0), LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    ))
+                    row.addView(label("${v.percent}%", 15.5f, MUTED, bold = true))
+                    versionsCard.addView(row)
+                    val track = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        background = rounded(0xFF17181A.toInt(), 4)
+                    }
+                    val fill = View(this).apply { background = rounded(ACCENT, 4) }
+                    track.addView(fill, LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT,
+                        v.percent.coerceIn(0, 100).toFloat()
+                    ))
+                    track.addView(View(this), LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT,
+                        (100 - v.percent.coerceIn(0, 100)).toFloat()
+                    ))
+                    versionsCard.addView(track, LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(8)
+                    ).apply { topMargin = dp(8) })
+                }
+            }
+        }
+        addCard(versionsCard)
+
+        // Private by design.
+        val privacy = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = liquidGlassPanel(24)
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+            addView(label("Private by design", 18f, Color.WHITE, bold = true))
+            addView(label("Anonymous random ID only.", 14.5f, MUTED).apply {
+                setPadding(0, dp(8), 0, 0)
+            })
+            addView(label("No name. No location. No personal data.", 14.5f, MUTED).apply {
+                setPadding(0, dp(4), 0, 0)
+            })
+        }
+        addCard(privacy)
+
+        // Bottom pill, like the preview.
+        val bottomPill = label("Settings  ›  OWNER  ›  App stats", 14.5f,
+            Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = charcoalButton(-2)
+            setPadding(dp(22), dp(16), dp(22), dp(16))
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+        }
+        addCard(bottomPill)
         box.addView(col)
     }
 
@@ -2153,7 +4421,7 @@ class MainActivity : Activity() {
         frame.addView(image, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ))
-        loadThumb(item, image, 1600)
+        loadThumb(item, image, 1600, immediate = true)
         if (item.isLive) {
             val texture = TextureView(this)
             frame.addView(texture, FrameLayout.LayoutParams(
@@ -2218,6 +4486,7 @@ class MainActivity : Activity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false; clipToPadding = false
             setPadding(dp(16), dp(46), dp(16), dp(10))
             // Wallpaper fills behind status/cutout; buttons stay
             // below whichever is taller (status bar or cutout).
@@ -2236,24 +4505,29 @@ class MainActivity : Activity() {
             previewing = false
             buildGallery()
         }
-        topBar.addView(back, LinearLayout.LayoutParams(dp(48), dp(48)))
+        topBar.addView(back, LinearLayout.LayoutParams(dp(62), dp(62)).apply {
+            marginStart = dp(-7); topMargin = dp(-7); bottomMargin = dp(-7)
+        })
         topBar.addView(View(this), LinearLayout.LayoutParams(0, dp(1), 1f))
         val infoBtn = glassCircleButton(IconKind.INFO, 48, "Wallpaper info", image) {
             showInfoDialog(item)
         }
-        topBar.addView(infoBtn, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-            marginEnd = dp(10)
+        topBar.addView(infoBtn, LinearLayout.LayoutParams(dp(62), dp(62)).apply {
+            marginEnd = dp(-4); topMargin = dp(-7); bottomMargin = dp(-7)
         })
         val shareBtn = glassCircleButton(IconKind.SEND, 48, "Share wallpaper", image) {
             share(item)
         }
-        topBar.addView(shareBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
+        topBar.addView(shareBtn, LinearLayout.LayoutParams(dp(62), dp(62)).apply {
+            marginEnd = dp(-7); topMargin = dp(-7); bottomMargin = dp(-7)
+        })
         frame.addView(topBar, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP
         ))
 
         // Bottom glass card with margin from edges (reference).
         val cardWrap = FrameLayout(this).apply {
+            clipChildren = false; clipToPadding = false
             setPadding(dp(16), 0, dp(16), dp(22))
             setOnApplyWindowInsetsListener { v, insets ->
                 try {
@@ -2272,182 +4546,346 @@ class MainActivity : Activity() {
             // the blurred photo behind it, thin 40%-white rim.
             background = LiquidGlassDrawable(
                 resources.displayMetrics.density, 28,
-                intArrayOf(0x730E3833.toInt(), 0x660A2E2A.toInt(), 0x59082622.toInt()),
+                intArrayOf(0x7326282B.toInt(), 0x661E2022.toInt(), 0x5917181A.toInt()),
                 0x66FFFFFF.toInt(), sheenAlpha = 0x33,
                 backdropRoot = { image },
                 backdrop = { c: Canvas -> image.draw(c) },
                 fallbackColors = intArrayOf(
-                    0xFF1E4F47.toInt(), 0xFC143B35.toInt(), 0xFA0D2C28.toInt()
+                    0xFF2E3035.toInt(), 0xFC232527.toInt(), 0xFA1C1D1F.toInt()
                 )
             )
-            clipRounded(this, 28)
+            // v1.61: no clipToOutline — it cut halos at the card
+            // edge; the glass drawable clips its own backdrop.
+            clipChildren = false; clipToPadding = false
             setPadding(dp(24), dp(24), dp(24), dp(22))
-            elevation = dp(16).toFloat()
+            elevation = 0f // v1.61: neumorphic pair instead
         }
         registerBlurView(card)
-        val titleRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.TOP
-        }
-        val titleTexts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        titleTexts.addView(label(item.title, 30f, Color.WHITE, bold = true).apply {
+        // v1.54 detail stats + slide-to-apply (preview v2 approved):
+        // title only (no "anime • 4K" line, no badge), Views /
+        // Downloads / Featured-in boxes, tag pills, Preview / Save /
+        // Share row, slide track. Everything stays inside the card.
+        card.addView(label(item.title, 27f, Color.WHITE, bold = true).apply {
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
         })
-        titleTexts.addView(label(item.category.lowercase(Locale.US), 15f, MUTED).apply {
-            setPadding(0, dp(6), 0, 0)
-        })
-        // Title column is width-constrained with clear space before the
-        // badge, so long titles wrap/ellipsize instead of running under it.
-        titleRow.addView(titleTexts, LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-        ).apply { marginEnd = dp(14) })
-        titleRow.addView(label(item.badge, 12f, Color.WHITE, bold = true).apply {
-            background = rounded(0xCC0F2F2A.toInt(), 8, 0x99FFFFFF.toInt())
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-        }, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) })
-        card.addView(titleRow)
 
-        // Preview pill: full-width liquid-glass row above the actions, so
-        // Save / Export / Apply keep their exact layout. Opens the true
-        // full-screen preview (no UI) before saving or applying.
-        var enterFullPreview: () -> Unit = {}
-        val previewBtn = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            background = LiquidGlassDrawable(
-                resources.displayMetrics.density, 24,
-                intArrayOf(0x4DFFFFFF, 0x33FFFFFF, 0x26FFFFFF),
-                0x80FFFFFF.toInt(), sheenAlpha = 0x26,
-                backdropRoot = { image },
-                backdrop = { c: Canvas -> image.draw(c) },
-                fallbackColors = intArrayOf(
-                    0xFF2A6B60.toInt(), 0xFF1E554C.toInt(), 0xFF17453E.toInt()
-                )
-            )
-            clipRounded(this, 24)
-            isClickable = true
-            isFocusable = true
-            contentDescription = "Preview full screen"
-            addView(
-                IconView(this@MainActivity, IconKind.EYE, Color.WHITE, strokeUnits = 1.9f),
-                LinearLayout.LayoutParams(dp(25), dp(25)).apply { marginEnd = dp(9) }
-            )
-            addView(label("Preview", 16f, Color.WHITE, bold = true).apply {
-                includeFontPadding = false
-                maxLines = 1
-            })
-            setOnClickListener { enterFullPreview() }
-        }
-        registerBlurView(previewBtn)
-        card.addView(previewBtn, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(48)
-        ).apply { topMargin = dp(18) })
+        fun formatCount(n: Long): String =
+            String.format(Locale.US, "%,d", n)
 
-        // Action row: Save (heart) / Export (download) / Apply Wallpaper pill.
-        // Top-aligned: circles and the pill container share the same top
-        // edge and 58dp height, so their centers sit on one axis. (v1.8
-        // used CENTER_VERTICAL + a 25dp bottom margin on the pill to fake
-        // alignment against the taller label columns; the pill ended up
-        // shorter than its 56dp and riding high, and its fixed 28dp
-        // corner radius exceeded half the rendered height, flattening
-        // the top edge.)
-        val actions = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.TOP
-            clipChildren = false
-            clipToPadding = false
-            setPadding(0, dp(22), 0, 0)
-        }
-        fun circleAction(kind: IconKind, text: String, onClick: () -> Unit): View {
-            val col = LinearLayout(this).apply {
+        val viewsValue = label(formatCount(item.views), 21f, Color.WHITE, bold = true)
+        val downloadsValue = label(formatCount(item.downloads), 21f, Color.WHITE, bold = true)
+        fun statBox(value: TextView, caption: String): View =
+            LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
+                gravity = Gravity.CENTER
+                background = charcoalButton(18)
+                elevation = 0f
+                setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                value.gravity = Gravity.CENTER
+                value.maxLines = 1
+                value.ellipsize = TextUtils.TruncateAt.END
+                addView(value)
+                addView(label(caption, 13f, MUTED).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(4), 0, 0)
+                    maxLines = 1
+                })
+            }
+        val statsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipChildren = false; clipToPadding = false
+        }
+        // Box 91dp tall for a 70dp face; margins pulled back so
+        // faces/gaps/card height stay exactly as v1.57.
+        statsRow.addView(
+            statBox(viewsValue, "Views"),
+            LinearLayout.LayoutParams(0, dp(91), 1f).apply {
+                marginStart = dp(-11); marginEnd = dp(-11)
+                topMargin = dp(-10); bottomMargin = dp(-11)
+            }
+        )
+        statsRow.addView(
+            statBox(downloadsValue, "Downloads"),
+            LinearLayout.LayoutParams(0, dp(91), 1f).apply {
+                marginEnd = dp(-11); topMargin = dp(-10); bottomMargin = dp(-11)
+            }
+        )
+        statsRow.addView(
+            statBox(
+                label(item.category, 21f, Color.WHITE, bold = true),
+                "Featured in"
+            ),
+            LinearLayout.LayoutParams(0, dp(91), 1f).apply {
+                marginEnd = dp(-11); topMargin = dp(-10); bottomMargin = dp(-11)
+            }
+        )
+        card.addView(statsRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(16) })
+
+        // Real counting: view +1 when detail opens (remote items only;
+        // local/seed items show 0). Label refreshes with server count.
+        if (item.remoteId != null) {
+            val rid = item.remoteId
+            Thread {
+                try {
+                    val o = Backend.recordStat(rid, "view")
+                    runOnUiThread {
+                        viewsValue.text = formatCount(o.optLong("views", item.views))
+                        downloadsValue.text = formatCount(o.optLong("downloads", item.downloads))
+                    }
+                } catch (e: Exception) { /* stats are best-effort */ }
+            }.start()
+        }
+        fun recordDownload() {
+            val rid = item.remoteId ?: return
+            Thread {
+                try {
+                    val o = Backend.recordStat(rid, "download")
+                    runOnUiThread {
+                        downloadsValue.text = formatCount(o.optLong("downloads", item.downloads))
+                    }
+                } catch (e: Exception) { /* best-effort */ }
+            }.start()
+        }
+
+        // Tag pills from title words (tappable -> search that word).
+        // Horizontal scroll inside the card so tags never run off edge.
+        val stopWords = setOf("on", "the", "of", "and", "my", "in", "a", "to", "with")
+        val tags = item.title.split(Regex("[^A-Za-z0-9]+"))
+            .filter { it.length > 2 && it.lowercase(Locale.US) !in stopWords }
+            .distinctBy { it.lowercase(Locale.US) }
+            .take(5)
+        if (tags.isNotEmpty()) {
+            val tagRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                clipChildren = false; clipToPadding = false
+            }
+            for (tag in tags) {
+                tagRow.addView(label(tag, 14f, Color.WHITE, bold = true).apply {
+                    background = charcoalButton(-2)
+                    elevation = 0f
+                    setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                    setPadding(dp(21), dp(14), dp(21), dp(14))
+                    maxLines = 1
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = "Search $tag"
+                    setOnClickListener {
+                        searchQuery = tag
+                        searchVisible = true
+                        settingsOpen = false
+                        requestsOpen = false
+                    appStatsOpen = false
+                        selectedCategory = null
+                        previewing = false
+                        fullPreview = false
+                        exitFullPreview = null
+                        buildGallery()
+                    }
+                }, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginEnd = dp(-2); topMargin = dp(-5); bottomMargin = dp(-5)
+                    if (tag == tags.first()) marginStart = dp(-5)
+                })
+            }
+            val tagScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                clipToPadding = false; clipChildren = false
+                addView(tagRow)
+            }
+            card.addView(tagScroll, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(14) })
+        }
+
+        // v1.69 v22: Quality selector only (AMOLED toggle removed
+        // at Nviime's request; AMOLED walls stay true black as
+        // uploaded). Choice applies to Save and slide-to-apply.
+        var selectedQuality = if (item.badge == "8K") "8K Ultra HD" else "4K"
+        if (!item.isLive) {
+            card.addView(label("Quality — choose before Save / Apply", 14f, MUTED, bold = true).apply {
+                setPadding(0, dp(16), 0, dp(8))
+            })
+            val qualityPills = ArrayList<TextView>()
+            val qRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                clipChildren = false; clipToPadding = false
+            }
+            fun paintQuality() {
+                for (pill in qualityPills) {
+                    pill.background = charcoalButton(-2, pink = pill.text.toString() == selectedQuality)
+                }
+            }
+            for (q in listOf("HD", "4K", "8K Ultra HD")) {
+                val pill = label(q, 14.5f, Color.WHITE, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                    maxLines = 1
+                    elevation = 0f
+                    setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                    isClickable = true; isFocusable = true
+                    contentDescription = "Quality $q"
+                    setOnClickListener { selectedQuality = q; paintQuality() }
+                }
+                qualityPills.add(pill)
+                qRow.addView(pill, LinearLayout.LayoutParams(
+                    0, dp(56), if (q == "8K Ultra HD") 1.5f else 1f
+                ).apply {
+                    marginStart = if (q == "HD") dp(-6) else dp(-3)
+                    marginEnd = if (q == "8K Ultra HD") dp(-6) else dp(-3)
+                    topMargin = dp(-6); bottomMargin = dp(-6)
+                })
+            }
+            paintQuality()
+            card.addView(qRow)
+        }
+
+        // Preview / Save / Share row (preview v2). Save exports the
+        // original to the gallery (download +1); Share shares the link.
+        var enterFullPreview: () -> Unit = {}
+        fun actionPill(text: String, onClick: () -> Unit): View =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                background = charcoalButton(-2)
+                elevation = 0f
+                setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                 isClickable = true
                 isFocusable = true
                 contentDescription = text
+                addView(label(text, 16f, Color.WHITE, bold = true).apply {
+                    includeFontPadding = false
+                    maxLines = 1
+                })
                 setOnClickListener { onClick() }
-            }
-            val btn = FrameLayout(this).apply {
-                background = frostedGlassCircle(
-                    backdropRoot = { image },
-                    backdrop = { c: Canvas -> image.draw(c) }
-                )
                 registerBlurView(this)
-                elevation = 0f
             }
-            val icon = IconView(this, kind, Color.WHITE, strokeUnits = 1.9f)
-            btn.addView(icon, FrameLayout.LayoutParams(dp(27), dp(27), Gravity.CENTER))
-            col.addView(btn, LinearLayout.LayoutParams(dp(58), dp(58)))
-            col.addView(label(text, 13f, Color.WHITE).apply {
-                gravity = Gravity.CENTER
-                setPadding(0, dp(7), 0, 0)
-            })
-            col.tag = icon
-            return col
-        }
-        val saveAction = circleAction(IconKind.HEART, "Save") { }
-        val saveIcon = saveAction.tag as IconView
-        fun paintSave() {
-            val fav = isFavorite(item)
-            saveIcon.filled = fav
-            saveIcon.iconColor = if (fav) HEART_RED else Color.WHITE
-        }
-        paintSave()
-        saveAction.setOnClickListener {
-            toggleFavorite(item)
-            paintSave()
-            toast(if (isFavorite(item)) "Saved to Favorites" else "Removed from Favorites")
-        }
-        actions.addView(saveAction, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { marginEnd = dp(16) })
-        val exportAction = circleAction(IconKind.DOWNLOAD, "Export") { exportWallpaper(item) }
-        actions.addView(exportAction, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { marginEnd = dp(16) })
-
-        // Pill sits in a 58dp-tall container (same height/top as the
-        // Save/Export circles) and is centered in it: pill center ==
-        // circle center, labels live only under the circles.
-        val applyWrap = FrameLayout(this).apply {
-            clipChildren = false
-            clipToPadding = false
-        }
-        val applyBtn = LinearLayout(this).apply {
+        val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            // Stadium radius comes from actual bounds height, never a
-            // fixed dp value, so both ends are always semicircles.
-            background = StadiumDrawable(Color.WHITE)
-            elevation = dp(4).toFloat()
-            setPadding(dp(18), 0, dp(18), 0)
-            isClickable = true
-            isFocusable = true
-            contentDescription = "Apply Wallpaper"
-            addView(
-                IconView(
-                    this@MainActivity, IconKind.LAYERS_OUTLINE,
-                    INK, strokeUnits = 2.1f
-                ),
-                LinearLayout.LayoutParams(dp(23), dp(23)).apply { marginEnd = dp(9) }
-            )
-            addView(label("Apply Wallpaper", 17f, INK, bold = true).apply {
-                includeFontPadding = false
-                maxLines = 1
-            })
-            setOnClickListener { applyDialog(item) }
+            clipChildren = false; clipToPadding = false
         }
-        applyWrap.addView(applyBtn, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(56), Gravity.CENTER
+        // Box 62dp tall for a 48dp face; margins pulled back.
+        actionRow.addView(
+            actionPill("Preview") { enterFullPreview() },
+            LinearLayout.LayoutParams(0, dp(62), 1.35f).apply {
+                marginStart = dp(-7); marginEnd = dp(-4)
+                topMargin = dp(-7); bottomMargin = dp(-7)
+            }
+        )
+        actionRow.addView(
+            actionPill("Save") { recordDownload(); exportWallpaper(item, selectedQuality) },
+            LinearLayout.LayoutParams(0, dp(62), 1f).apply {
+                marginEnd = dp(-4); topMargin = dp(-7); bottomMargin = dp(-7)
+            }
+        )
+        actionRow.addView(
+            actionPill("Share") { share(item) },
+            LinearLayout.LayoutParams(0, dp(62), 1f).apply {
+                marginEnd = dp(-7); topMargin = dp(-7); bottomMargin = dp(-7)
+            }
+        )
+        card.addView(actionRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(14) })
+
+        // Slide to apply: drag the white pill right to the pink check.
+        // Release early springs back; reaching the check (or a tap, for
+        // accessibility) opens the Home / Lock / Both picker as before.
+        // v1.64 v16: ONE proper pill track (halo=false, face fills
+        // the full bounds). v1.63's halo-reserve inset shrank the
+        // track face and the oversized separate white/pink ovals
+        // left a grey rectangle exposed in the middle ("slider
+        // still broken"). Thumb + check now sit INSIDE the pill.
+        val slideTrack = FrameLayout(this).apply {
+            visibility = View.VISIBLE
+            background = charcoalButton(-2, halo = false)
+        }
+        val chevrons = label("›  ›  ›", 22f, MUTED, bold = true).apply {
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+        }
+        slideTrack.addView(chevrons, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
         ))
-        // 16dp gap after Export (its marginEnd), pill takes the rest.
-        actions.addView(applyWrap, LinearLayout.LayoutParams(
-            0, dp(58), 1f
-        ))
-        card.addView(actions)
+        val checkPill = FrameLayout(this).apply {
+            // Pink check CIRCLE inside the right end of the track.
+            background = charcoalButton(-1, pink = true, halo = false)
+            elevation = 0f
+            addView(label("✓", 22f, Color.WHITE, bold = true).apply {
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+            }, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            ))
+        }
+        slideTrack.addView(checkPill, FrameLayout.LayoutParams(
+            dp(48), dp(48), Gravity.END or Gravity.CENTER_VERTICAL
+        ).apply { marginEnd = dp(8) })
+        val slideThumb = FrameLayout(this).apply {
+            background = charcoalButton(-2, white = true, halo = false)
+            elevation = 0f
+            contentDescription = "Slide to apply wallpaper"
+            isFocusable = true
+            addView(
+                IconView(this@MainActivity, IconKind.GRID, INK, strokeUnits = 2.0f),
+                FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER)
+            )
+        }
+        slideTrack.addView(slideThumb, FrameLayout.LayoutParams(
+            dp(112), dp(48), Gravity.START or Gravity.CENTER_VERTICAL
+        ).apply { marginStart = dp(8) })
+        var slideTriggered = false
+        var downX = 0f
+        var startTx = 0f
+        slideThumb.setOnTouchListener { v, event ->
+            val maxTx = (slideTrack.width - v.width - dp(16)).coerceAtLeast(0).toFloat()
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    // v1.73 v28: thumb sinks in while sliding
+                    // (touch listener bypasses pressed state).
+                    v.isPressed = true
+                    v.animate().cancel()
+                    downX = event.rawX
+                    startTx = v.translationX
+                    slideTriggered = false
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    v.translationX = (startTx + event.rawX - downX)
+                        .coerceIn(0f, maxTx)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.isPressed = false
+                    val moved = kotlin.math.abs(event.rawX - downX)
+                    val reached = maxTx > 0 && v.translationX >= maxTx * 0.82f
+                    v.animate().translationX(0f).setDuration(220)
+                        .setInterpolator(DecelerateInterpolator()).start()
+                    if (!slideTriggered && (reached || moved < dp(10))) {
+                        slideTriggered = true
+                        v.performClick()
+                        applyDialog(item, selectedQuality)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        slideThumb.setOnClickListener { /* handled in touch; a11y click below */ }
+        // One 64dp pill track, fully inside the card.
+        card.addView(slideTrack, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(64)
+        ).apply { topMargin = dp(14) })
+        card.addView(label("Slide to apply", 13f, MUTED).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, 0)
+        })
 
         cardWrap.addView(card, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -2459,8 +4897,10 @@ class MainActivity : Activity() {
         // ---- Full-screen preview: wallpaper only, zero UI ----
         // Hint pill, shown briefly on entry then faded out.
         val hint = label("Tap to exit preview", 14f, Color.WHITE, bold = true).apply {
-            background = rounded(0x99000000.toInt(), 20, 0x66FFFFFF.toInt())
-            setPadding(dp(16), dp(9), dp(16), dp(9))
+            background = charcoalButton(-2)
+            elevation = 0f
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            setPadding(dp(21), dp(14), dp(21), dp(14))
             visibility = View.GONE
             alpha = 0f
         }
@@ -2559,26 +4999,154 @@ class MainActivity : Activity() {
         setContentView(frame)
     }
 
-    private fun applyDialog(item: WallpaperItem) {
+    /** Download +1 (apply/save) for online items; best-effort. */
+    private fun recordDownloadStat(item: WallpaperItem) {
+        val rid = item.remoteId ?: return
+        Thread {
+            try { Backend.recordStat(rid, "download") } catch (e: Exception) {}
+        }.start()
+    }
+
+    /**
+     * v1.61 v13: custom neumorphic dialog replacing the system
+     * AlertDialog buttons/items (apply picker, info Close/Delete,
+     * delete confirm, upload title/section, import) — charcoal
+     * liquid-glass card with neumorphic edge, item rows and
+     * Cancel/Apply as neumorphic pills, pink #84223C primary.
+     */
+    private fun showNeumorphicDialog(
+        title: String,
+        message: String? = null,
+        content: View? = null,
+        items: List<String> = emptyList(),
+        onItem: ((Int) -> Unit)? = null,
+        buttons: List<Triple<String, Boolean, () -> Unit>> = emptyList()
+    ) {
+        if (isFinishing || isDestroyed) return
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = liquidGlassPanel(28)
+            clipChildren = false; clipToPadding = false
+            setPadding(dp(22), dp(22), dp(22), dp(18))
+        }
+        card.addView(label(title, 21f, Color.WHITE, bold = true))
+        if (!message.isNullOrBlank()) {
+            card.addView(label(message, 14.5f, MUTED).apply {
+                setPadding(0, dp(8), 0, 0)
+                setLineSpacing(0f, 1.2f)
+            })
+        }
+        if (content != null) {
+            card.addView(content, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(14) })
+        }
+        val dialog = AlertDialog.Builder(this).setView(card).create()
+        if (items.isNotEmpty()) {
+            val list = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                clipChildren = false; clipToPadding = false
+                setPadding(0, dp(10), 0, 0)
+            }
+            items.forEachIndexed { index, text ->
+                list.addView(label(text, 15.5f, Color.WHITE, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    background = charcoalButton(-2)
+                    elevation = 0f
+                    setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                    setPadding(dp(20), dp(16), dp(20), dp(16))
+                    isClickable = true; isFocusable = true
+                    setOnClickListener {
+                        dialog.dismiss()
+                        onItem?.invoke(index)
+                    }
+                }, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginStart = dp(-6); marginEnd = dp(-6)
+                    topMargin = dp(-4); bottomMargin = dp(-4)
+                })
+            }
+            val scroll = ScrollView(this).apply {
+                isVerticalScrollBarEnabled = false
+                clipChildren = false; clipToPadding = false
+                addView(list)
+            }
+            card.addView(scroll, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+        }
+        if (buttons.isNotEmpty()) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                clipChildren = false; clipToPadding = false
+                setPadding(0, dp(14), 0, 0)
+            }
+            for ((text, primary, action) in buttons) {
+                row.addView(pillButton(text, filled = primary) {
+                    dialog.dismiss()
+                    action()
+                }, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginStart = dp(-4); marginEnd = dp(-4)
+                    topMargin = dp(-6); bottomMargin = dp(-6)
+                })
+            }
+            card.addView(row)
+        }
+        try {
+            dialog.show()
+            dialog.window?.setBackgroundDrawable(
+                android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            )
+            dialog.window?.setLayout(
+                resources.displayMetrics.widthPixels - dp(36),
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        } catch (e: Exception) {
+            // Dialog is cosmetic; never crash the flow for it.
+        }
+    }
+
+    private fun styledDialogInput(hintText: String): EditText =
+        EditText(this).apply {
+            hint = hintText
+            setHintTextColor(MUTED)
+            setTextColor(TEXT)
+            textSize = 15.5f
+            background = charcoalButton(20)
+            elevation = 0f
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            setPadding(dp(21), dp(19), dp(21), dp(19))
+        }
+
+    private fun applyDialog(item: WallpaperItem, quality: String = "4K") {
         if (item.isLive) {
             applyLive(item)
             return
         }
-        AlertDialog.Builder(this)
-            .setTitle("Apply Wallpaper")
-            .setItems(arrayOf("Set Home", "Set Lock", "Set Both")) { _, which ->
+        showNeumorphicDialog(
+            title = "Apply Wallpaper",
+            items = listOf("Set Home", "Set Lock", "Set Both"),
+            onItem = { which ->
                 when (which) {
-                    0 -> setWallpaper(item, WallpaperManager.FLAG_SYSTEM, "Home screen")
-                    1 -> setWallpaper(item, WallpaperManager.FLAG_LOCK, "Lock screen")
+                    0 -> setWallpaper(item, WallpaperManager.FLAG_SYSTEM, "Home screen", quality)
+                    1 -> setWallpaper(item, WallpaperManager.FLAG_LOCK, "Lock screen", quality)
                     else -> setWallpaper(
                         item,
                         WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK,
-                        "Home + lock screens"
+                        "Home + lock screens", quality
                     )
                 }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+            },
+            buttons = listOf(Triple("Cancel", false) {})
+        )
     }
 
     /** Live apply: copy video into app storage, remember path for the
@@ -2600,6 +5168,7 @@ class MainActivity : Activity() {
                     val intent = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
                         putExtra(WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT, component)
                     }
+                    recordDownloadStat(item)
                     try {
                         startActivity(intent)
                     } catch (e: Exception) {
@@ -2622,21 +5191,47 @@ class MainActivity : Activity() {
         lines.append("Section: ${item.category}\n")
         lines.append("Resolution: ${item.width} × ${item.height}\n")
         lines.append("Size: ${formatSize(item.size)}\n")
-        lines.append("Quality: ${item.badge}")
+        lines.append("Quality: ${if (item.badge == "8K") "8K Ultra HD" else item.badge}")
+        if (item.isAmoled) lines.append("\nAMOLED: true black #000000")
         if (item.isLive) lines.append("\nType: Live wallpaper")
         if (item.isRemote) lines.append("\nSource: Online gallery")
-        val builder = AlertDialog.Builder(this)
-            .setTitle(item.title)
-            .setMessage(lines.toString())
-            .setPositiveButton("Close", null)
+        val infoButtons = ArrayList<Triple<String, Boolean, () -> Unit>>()
         if (!item.isSeed && !item.isRemote) {
-            builder.setNegativeButton("Delete") { _, _ -> confirmDelete(item) }
+            infoButtons.add(Triple("Delete", false) { confirmDelete(item) })
         }
-        builder.show()
+        infoButtons.add(Triple("Close", true) {})
+        showNeumorphicDialog(
+            title = item.title,
+            message = lines.toString(),
+            buttons = infoButtons
+        )
+    }
+
+    private fun qualityMaxDim(quality: String): Int = when (quality) {
+        "HD" -> 1920
+        "8K Ultra HD" -> 7680
+        else -> 3840
+    }
+
+    /** v1.69: scale to the chosen quality's long edge (8K =
+     *  7680, e.g. 3456x7680 portrait). Android may resize when
+     *  applying; the saved file stays at the chosen size. */
+    private fun transformBitmap(src: Bitmap, quality: String): Bitmap {
+        val target = qualityMaxDim(quality)
+        val longest = max(src.width, src.height)
+        if (longest == target) return src
+        val scale = target.toFloat() / longest
+        return Bitmap.createScaledBitmap(
+            src,
+            (src.width * scale).toInt().coerceAtLeast(1),
+            (src.height * scale).toInt().coerceAtLeast(1), true
+        )
     }
 
     /** Export: save the original image into the device gallery (Pictures/Nviime Walls). */
-    private fun exportWallpaper(item: WallpaperItem) {
+    private fun exportWallpaper(
+        item: WallpaperItem, quality: String = "4K"
+    ) {
         if (android.os.Build.VERSION.SDK_INT < 29 &&
             checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -2681,14 +5276,27 @@ class MainActivity : Activity() {
                     toast("Saved to gallery · Pictures/Nviime Walls")
                     return@Thread
                 }
-                val bytes = openStream(item).use { it.readBytes() }
+                // v1.69: chosen quality re-encodes at max quality;
+                // untouched 4K original keeps its exact bytes.
+                val needsTransform = quality != "4K" || item.badge == "8K"
+                val bytes = if (needsTransform) {
+                    val decoded = decodeSampled(item, qualityMaxDim(quality))
+                        ?: throw IllegalStateException("Could not decode image")
+                    val outBmp = transformBitmap(decoded, quality)
+                    val baos = java.io.ByteArrayOutputStream()
+                    outBmp.compress(Bitmap.CompressFormat.JPEG, 97, baos)
+                    if (outBmp !== decoded) outBmp.recycle()
+                    decoded.recycle()
+                    baos.toByteArray()
+                } else openStream(item).use { it.readBytes() }
                 val ext = when {
                     bytes.size > 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> "jpg"
                     bytes.size > 4 && bytes[1] == 'P'.code.toByte() -> "png"
                     else -> "jpg"
                 }
                 val mime = if (ext == "png") "image/png" else "image/jpeg"
-                val name = item.title.replace(Regex("[^A-Za-z0-9_-]"), "_") + "." + ext
+                val suffix = if (quality == "8K Ultra HD") "_8K" else ""
+                val name = item.title.replace(Regex("[^A-Za-z0-9_-]"), "_") + suffix + "." + ext
                 val resolver = contentResolver
                 val values = android.content.ContentValues().apply {
                     put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name)
@@ -2718,12 +5326,16 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun setWallpaper(item: WallpaperItem, flags: Int, labelText: String) {
+    private fun setWallpaper(
+        item: WallpaperItem, flags: Int, labelText: String,
+        quality: String = "4K"
+    ) {
         toast("Setting wallpaper…")
         Thread {
             try {
-                val bmp = decodeSampled(item, 3200)
+                val decoded = decodeSampled(item, qualityMaxDim(quality))
                     ?: throw IllegalStateException("Could not decode image")
+                val bmp = transformBitmap(decoded, quality)
                 val dm = resources.displayMetrics
                 val targetAspect = dm.widthPixels.toFloat() / dm.heightPixels.toFloat()
                 val bmpAspect = bmp.width.toFloat() / bmp.height.toFloat()
@@ -2737,6 +5349,7 @@ class MainActivity : Activity() {
                     Rect(0, y, bmp.width, y + h)
                 }
                 WallpaperManager.getInstance(this).setBitmap(bmp, crop, true, flags)
+                recordDownloadStat(item)
                 toast("$labelText wallpaper set")
             } catch (e: Exception) {
                 toast("Could not set wallpaper: ${e.message}")
@@ -2795,29 +5408,31 @@ class MainActivity : Activity() {
     }
 
     private fun confirmDelete(item: WallpaperItem) {
-        AlertDialog.Builder(this)
-            .setTitle("Delete wallpaper?")
-            .setMessage("\"${item.title}\" will be removed from this phone.")
-            .setPositiveButton("Delete") { _, _ ->
-                Thread {
-                    try {
-                        item.file?.delete()
-                        items = items.filter { it.key != item.key }
-                        if (favorites.remove(item.favId)) saveFavorites()
-                        saveMetadata()
-                        thumbCache.keys.removeAll { it.startsWith(item.key) }
-                        toast("Deleted \"${item.title}\"")
-                        runOnUiThread {
-                            previewing = false
-                            buildGallery()
+        showNeumorphicDialog(
+            title = "Delete wallpaper?",
+            message = "\"${item.title}\" will be removed from this phone.",
+            buttons = listOf(
+                Triple("Cancel", false) {},
+                Triple("Delete", true) {
+                    Thread {
+                        try {
+                            item.file?.delete()
+                            items = items.filter { it.key != item.key }
+                            if (favorites.remove(item.favId)) saveFavorites()
+                            saveMetadata()
+                            thumbCache.snapshot().keys.filter { it.startsWith(item.key) }.forEach { thumbCache.remove(it) }
+                            toast("Deleted \"${item.title}\"")
+                            runOnUiThread {
+                                previewing = false
+                                buildGallery()
+                            }
+                        } catch (e: Exception) {
+                            toast("Could not delete: ${e.message}")
                         }
-                    } catch (e: Exception) {
-                        toast("Could not delete: ${e.message}")
-                    }
-                }.start()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                    }.start()
+                }
+            )
+        )
     }
 
     // ---------- upload ----------
@@ -2855,27 +5470,29 @@ class MainActivity : Activity() {
         val suggestedTitle = displayName.substringBeforeLast('.')
             .replace('_', ' ').replace('-', ' ').trim()
             .ifEmpty { "Wallpaper" }
-        val input = EditText(this).apply {
+        val input = styledDialogInput("Title").apply {
             setText(suggestedTitle)
             setSelection(text.length)
-            hint = "Title"
         }
-        AlertDialog.Builder(this)
-            .setTitle("Upload wallpaper")
-            .setMessage("Original HD/4K file is kept untouched and shared online.")
-            .setView(input)
-            .setPositiveButton("Next") { _, _ ->
-                val title = input.text.toString().trim().ifEmpty { suggestedTitle }
-                AlertDialog.Builder(this)
-                    .setTitle("Choose a section")
-                    .setItems(CATEGORIES.toTypedArray()) { _, which ->
-                        saveUpload(uri, displayName, title, CATEGORIES[which])
-                    }
-                    .setNegativeButton("Cancel", null)
-                    .show()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+        showNeumorphicDialog(
+            title = "Upload wallpaper",
+            message = "Original HD/4K/8K file is kept untouched and shared online.",
+            content = input,
+            buttons = listOf(
+                Triple("Cancel", false) {},
+                Triple("Next", true) {
+                    val title = input.text.toString().trim().ifEmpty { suggestedTitle }
+                    showNeumorphicDialog(
+                        title = "Choose a section",
+                        items = CATEGORIES,
+                        onItem = { which ->
+                            saveUpload(uri, displayName, title, CATEGORIES[which])
+                        },
+                        buttons = listOf(Triple("Cancel", false) {})
+                    )
+                }
+            )
+        )
     }
 
     private fun saveUpload(uri: Uri, displayName: String, title: String, category: String) {
@@ -2972,24 +5589,25 @@ class MainActivity : Activity() {
     // ---------- import from link ----------
 
     private fun importFromLinkDialog() {
-        val input = EditText(this).apply {
-            hint = "https://example.com/wallpaper.jpg"
+        val input = styledDialogInput("https://example.com/wallpaper.jpg").apply {
             inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
         }
-        AlertDialog.Builder(this)
-            .setTitle("Import from link")
-            .setMessage("Paste a direct image link. The original file is downloaded untouched.")
-            .setView(input)
-            .setPositiveButton("Import") { _, _ ->
-                val url = input.text.toString().trim()
-                if (url.isEmpty()) {
-                    toast("Paste an image link first")
-                } else {
-                    downloadFromLink(url)
+        showNeumorphicDialog(
+            title = "Import from link",
+            message = "Paste a direct image link. The original file is downloaded untouched.",
+            content = input,
+            buttons = listOf(
+                Triple("Cancel", false) {},
+                Triple("Import", true) {
+                    val url = input.text.toString().trim()
+                    if (url.isEmpty()) {
+                        toast("Paste an image link first")
+                    } else {
+                        downloadFromLink(url)
+                    }
                 }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+            )
+        )
     }
 
     private fun downloadFromLink(urlText: String) {
