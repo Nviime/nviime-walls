@@ -5326,35 +5326,265 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    /**
+     * v1.77 apply fix: previously the full 3840/7680-tall bitmap was
+     * handed to WallpaperManager with a crop Rect and the return
+     * value ignored, so OxygenOS could silently reject it while the
+     * app toasted "wallpaper set". Now: pre-crop to screen aspect,
+     * scale to the wallpaper desired dimensions (never send a
+     * 3840/7680 bitmap; the quality choice still governs the
+     * Save/Export file), suggest those dimensions, and only toast
+     * success when the wallpaper id actually changes. Escalates
+     * setBitmap -> setStream -> legacy setBitmap, then falls back
+     * to the system wallpaper setter with an honest message.
+     */
     private fun setWallpaper(
         item: WallpaperItem, flags: Int, labelText: String,
         quality: String = "4K"
     ) {
         toast("Setting wallpaper…")
         Thread {
+            var decoded: Bitmap? = null
+            var prepared: Bitmap? = null
             try {
-                val decoded = decodeSampled(item, qualityMaxDim(quality))
-                    ?: throw IllegalStateException("Could not decode image")
-                val bmp = transformBitmap(decoded, quality)
+                val wm = WallpaperManager.getInstance(this)
                 val dm = resources.displayMetrics
-                val targetAspect = dm.widthPixels.toFloat() / dm.heightPixels.toFloat()
-                val bmpAspect = bmp.width.toFloat() / bmp.height.toFloat()
-                val crop: Rect = if (bmpAspect > targetAspect) {
-                    val w = (bmp.height * targetAspect).toInt()
-                    val x = (bmp.width - w) / 2
-                    Rect(x, 0, x + w, bmp.height)
-                } else {
-                    val h = (bmp.width / targetAspect).toInt()
-                    val y = (bmp.height - h) / 2
-                    Rect(0, y, bmp.width, y + h)
+                var targetW = wm.desiredMinimumWidth
+                var targetH = wm.desiredMinimumHeight
+                if (targetW <= 0 || targetH <= 0) {
+                    targetW = dm.widthPixels
+                    targetH = dm.heightPixels
                 }
-                WallpaperManager.getInstance(this).setBitmap(bmp, crop, true, flags)
-                recordDownloadStat(item)
-                toast("$labelText wallpaper set")
+                // Safety cap so an oversized desired size can never
+                // recreate the silent-reject bug.
+                val longestTarget = max(targetW, targetH)
+                if (longestTarget > 3200) {
+                    val cap = 3200f / longestTarget
+                    targetW = (targetW * cap).toInt().coerceAtLeast(1)
+                    targetH = (targetH * cap).toInt().coerceAtLeast(1)
+                }
+                // Speed (v1.77): decode sampled directly to the
+                // desired size only — never decode/upscale to
+                // 3840/7680 for apply (that was the slowness: full
+                // 1728x3840/3456x7680 decode + upscale + huge
+                // WallpaperManager transfer). The quality choice
+                // still governs the Save/Export file, not apply.
+                val decodeDim = max(targetW, targetH)
+                decoded = decodeSampled(item, decodeDim)
+                    ?: throw IllegalStateException("Could not decode image")
+                prepared = prepareWallpaperBitmap(
+                    decoded, dm.widthPixels, dm.heightPixels, targetW, targetH
+                )
+                try {
+                    wm.suggestDesiredDimensions(prepared.width, prepared.height)
+                } catch (e: Exception) {
+                    // Advisory only; setting still proceeds.
+                }
+                if (applyWallpaperVerified(wm, prepared, flags)) {
+                    recordDownloadStat(item)
+                    toast("$labelText wallpaper set")
+                } else if (openSystemWallpaperSetter(prepared)) {
+                    toast("Couldn't set it directly — pick it in the system wallpaper screen")
+                } else {
+                    toast("Could not set wallpaper on this phone")
+                }
             } catch (e: Exception) {
-                toast("Could not set wallpaper: ${e.message}")
+                val bmp = prepared
+                if (bmp != null && openSystemWallpaperSetter(bmp)) {
+                    toast("Couldn't set it directly — pick it in the system wallpaper screen")
+                } else {
+                    toast("Could not set wallpaper: ${e.message}")
+                }
+            } finally {
+                // WallpaperManager copies the bitmap before returning,
+                // so recycling after the calls is safe.
+                try { prepared?.recycle() } catch (e: Exception) {}
+                if (decoded !== prepared) {
+                    try { decoded?.recycle() } catch (e: Exception) {}
+                }
             }
         }.start()
+    }
+
+    /** Center-crop to exact screen aspect, then high-quality scale
+     *  to fit inside the desired dimensions, ARGB_8888. */
+    private fun prepareWallpaperBitmap(
+        src: Bitmap, screenW: Int, screenH: Int, targetW: Int, targetH: Int
+    ): Bitmap {
+        val targetAspect = screenW.toFloat() / screenH.toFloat()
+        val srcAspect = src.width.toFloat() / src.height.toFloat()
+        val cropW: Int
+        val cropH: Int
+        if (srcAspect > targetAspect) {
+            cropH = src.height
+            cropW = (src.height * targetAspect).toInt().coerceIn(1, src.width)
+        } else {
+            cropW = src.width
+            cropH = (src.width / targetAspect).toInt().coerceIn(1, src.height)
+        }
+        val x = (src.width - cropW) / 2
+        val y = (src.height - cropH) / 2
+        var bmp = Bitmap.createBitmap(src, x, y, cropW, cropH)
+        val scale = minOf(
+            targetW.toFloat() / bmp.width,
+            targetH.toFloat() / bmp.height
+        )
+        if (scale != 1f) {
+            val scaled = Bitmap.createScaledBitmap(
+                bmp,
+                (bmp.width * scale).toInt().coerceAtLeast(1),
+                (bmp.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+            if (scaled !== bmp) {
+                bmp.recycle()
+                bmp = scaled
+            }
+        }
+        if (bmp.config != Bitmap.Config.ARGB_8888) {
+            val converted = bmp.copy(Bitmap.Config.ARGB_8888, false)
+            if (converted != null && converted !== bmp) {
+                bmp.recycle()
+                bmp = converted
+            }
+        }
+        return bmp
+    }
+
+    private fun wallpaperId(wm: WallpaperManager, flag: Int): Int = try {
+        wm.getWallpaperId(flag)
+    } catch (e: Exception) {
+        -1
+    }
+
+    /** True only when every required flag's wallpaper id changed to
+     *  a new positive id after the set call. */
+    private fun idsChanged(
+        wm: WallpaperManager, required: List<Int>, before: Map<Int, Int>
+    ): Boolean = required.all { flag ->
+        val after = wallpaperId(wm, flag)
+        after > 0 && after != before[flag]
+    }
+
+    private fun trySetBitmap(
+        wm: WallpaperManager, bmp: Bitmap, flagSet: Int, required: List<Int>
+    ): Boolean {
+        val before = required.associateWith { wallpaperId(wm, it) }
+        val result = try {
+            wm.setBitmap(bmp, null, true, flagSet)
+        } catch (e: Exception) {
+            0
+        }
+        if (idsChanged(wm, required, before)) return true
+        // Return value alone is not proof on OxygenOS (the v1.76
+        // bug), so a nonzero result with an unchanged id escalates
+        // to the next method instead of claiming success.
+        return result != 0 && required.all { wallpaperId(wm, it) <= 0 }
+    }
+
+    private fun trySetStream(
+        wm: WallpaperManager, bmp: Bitmap, flagSet: Int, required: List<Int>
+    ): Boolean {
+        val before = required.associateWith { wallpaperId(wm, it) }
+        val bytes = java.io.ByteArrayOutputStream().use { out ->
+            bmp.compress(Bitmap.CompressFormat.JPEG, 97, out)
+            out.toByteArray()
+        }
+        val result = try {
+            java.io.ByteArrayInputStream(bytes).use { input ->
+                wm.setStream(input, null, true, flagSet)
+            }
+        } catch (e: Exception) {
+            0
+        }
+        if (idsChanged(wm, required, before)) return true
+        return result != 0 && required.all { wallpaperId(wm, it) <= 0 }
+    }
+
+    /** Escalating verified apply. Both: combined first, then each
+     *  flag separately. Home also gets the legacy plain setBitmap. */
+    private fun applyWallpaperVerified(
+        wm: WallpaperManager, bmp: Bitmap, flags: Int
+    ): Boolean {
+        val system = WallpaperManager.FLAG_SYSTEM
+        val lock = WallpaperManager.FLAG_LOCK
+        val required = when (flags) {
+            system -> listOf(system)
+            lock -> listOf(lock)
+            else -> listOf(system, lock)
+        }
+        // (a) setBitmap, combined for Both.
+        if (trySetBitmap(wm, bmp, flags, required)) return true
+        if (required.size > 1) {
+            // Combined failed: set each separately, verify each.
+            val okByFlag = HashMap<Int, Boolean>()
+            for (flag in required) {
+                okByFlag[flag] =
+                    trySetBitmap(wm, bmp, flag, listOf(flag)) ||
+                    trySetStream(wm, bmp, flag, listOf(flag))
+            }
+            if (okByFlag.values.all { it }) return true
+            // Lock verified but home not: legacy call for home.
+            if (okByFlag[lock] == true && okByFlag[system] != true) {
+                return tryLegacySetBitmap(wm, bmp)
+            }
+            return false
+        }
+        // (b) setStream.
+        if (trySetStream(wm, bmp, flags, required)) return true
+        // (c) legacy plain setBitmap, home only.
+        if (flags == system) return tryLegacySetBitmap(wm, bmp)
+        return false
+    }
+
+    private fun tryLegacySetBitmap(wm: WallpaperManager, bmp: Bitmap): Boolean {
+        val before = wallpaperId(wm, WallpaperManager.FLAG_SYSTEM)
+        return try {
+            @Suppress("DEPRECATION")
+            wm.setBitmap(bmp)
+            val after = wallpaperId(wm, WallpaperManager.FLAG_SYSTEM)
+            (after > 0 && after != before) || after <= 0
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** Last resort: hand the prepared image to the system wallpaper
+     *  setter via the existing ShareProvider cache URI. */
+    private fun openSystemWallpaperSetter(bmp: Bitmap): Boolean {
+        return try {
+            val dir = File(cacheDir, "share").apply { mkdirs() }
+            val dest = File(dir, "apply-wallpaper.jpg")
+            dest.outputStream().use { out ->
+                bmp.compress(Bitmap.CompressFormat.JPEG, 97, out)
+            }
+            val uri = Uri.parse(
+                "content://com.nviime.walls.files/cache/apply-wallpaper.jpg"
+            )
+            val intent = Intent(Intent.ACTION_ATTACH_DATA).apply {
+                setDataAndType(uri, "image/jpeg")
+                putExtra("mimeType", "image/jpeg")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                clipData = ClipData.newUri(contentResolver, "Wallpaper", uri)
+            }
+            val opened = java.util.concurrent.atomic.AtomicBoolean(false)
+            val done = java.util.concurrent.CountDownLatch(1)
+            runOnUiThread {
+                try {
+                    startActivity(intent)
+                    opened.set(true)
+                } catch (e: Exception) {
+                    opened.set(false)
+                } finally {
+                    done.countDown()
+                }
+            }
+            // runOnUiThread posts async from this worker thread.
+            done.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            opened.get()
+        } catch (e: Exception) {
+            false
+        }
     }
 
     private fun share(item: WallpaperItem) {
