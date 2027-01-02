@@ -1,5 +1,5 @@
 #!/bin/bash
-# Manual APK build for Nviime Walls v1.74 (no Gradle).
+# Manual APK build for Nviime Walls v1.75 (no Gradle).
 # Same proven pipeline as Zplit: kotlinc + aapt2 + d8 + zipalign + apksigner,
 # local tools only.
 set -e
@@ -21,7 +21,7 @@ sed 's|<manifest xmlns:android="http://schemas.android.com/apk/res/android">|<ma
 $BT/aapt2 compile --dir app/src/main/res -o manual-build/res.zip
 $BT/aapt2 link -o manual-build/app-unsigned.apk -I $AJ \
   --manifest manual-build/AndroidManifest.xml manual-build/res.zip -A app/src/main/assets \
-  --min-sdk-version 26 --target-sdk-version 34 --version-code 75 --version-name 1.74
+  --min-sdk-version 26 --target-sdk-version 34 --version-code 76 --version-name 1.75
 
 # 3. Dex (app classes + Kotlin stdlib) and package
 $BT/d8 --min-api 26 --lib $AJ --output manual-build/dex \
@@ -32,8 +32,8 @@ $BT/d8 --min-api 26 --lib $AJ --output manual-build/dex \
 $BT/zipalign -f 4 manual-build/app-unsigned.apk manual-build/app-aligned.apk
 KS_PASS="$(cat .keystore-pass.txt)" $BT/apksigner sign --ks walls-release.keystore \
   --ks-pass env:KS_PASS --key-pass env:KS_PASS \
-  --out NviimeWalls-v1.74.apk manual-build/app-aligned.apk
+  --out NviimeWalls-v1.75.apk manual-build/app-aligned.apk
 
-$BT/apksigner verify NviimeWalls-v1.74.apk
-$BT/aapt dump badging NviimeWalls-v1.74.apk | head -8
-echo "DONE: ~/workspace/wallpaper-app/NviimeWalls-v1.74.apk"
+$BT/apksigner verify NviimeWalls-v1.75.apk
+$BT/aapt dump badging NviimeWalls-v1.75.apk | head -8
+echo "DONE: ~/workspace/wallpaper-app/NviimeWalls-v1.75.apk"
