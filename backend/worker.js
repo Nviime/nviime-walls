@@ -6,12 +6,39 @@
 // immediately; uploads without it are held as "pending" for moderation).
 //
 // API:
+//   GET  /api/version           -> latest app release (in-app update alerts)
+//   GET  /api/update.apk        -> proxy-stream the latest release APK
+//                                  (phones reach workers.dev reliably even
+//                                  when GitHub's asset host fails on-device)
 //   GET  /api/wallpapers        -> JSON array, newest approved first (max 100)
 //   POST /api/upload            -> multipart form: file (image), title (text)
 //                                  optional header X-Upload-Token: OWNER_TOKEN
 //   GET  /img/<id>              -> the image bytes (long cache)
+//   POST /api/request           -> JSON {category,description,style}
+//   GET  /api/requests          -> owner-only list
+//   POST /api/stats             -> JSON {id, kind:"view"|"download"}
+//                                  increments + returns {id,views,downloads}
+//   POST /api/app-ping          -> JSON {installId,versionName,versionCode}
+//                                  anonymous install/active tracking only
+//   GET  /api/app-stats         -> owner-only install/active/version totals
 //   POST /api/moderate          -> JSON {id, action:"approve"|"reject"}
 //                                  requires X-Upload-Token: OWNER_TOKEN
+
+// Latest published app release — bump these fields on EVERY release,
+// then redeploy the worker. Installed apps with a lower versionCode show
+// an "Update available" dialog pointing at apkUrl. apkUrl is this
+// worker's own /api/update.apk proxy (streamed from githubApkUrl
+// server-side) so in-app updates don't depend on the phone reaching
+// GitHub's release-asset host.
+const LATEST = {
+  versionCode: 75,
+  versionName: "1.74",
+  publicVersion: "v1.48",
+  apkUrl: "https://nviime-walls.nviime.workers.dev/api/update.apk",
+  githubApkUrl:
+    "https://github.com/Nviime/nviime-walls/releases/download/v1.48/NviimeWalls-v1.48.apk",
+  notes: "App stats: installs + active devices",
+};
 
 const MAX_BYTES = 25 * 1024 * 1024; // 25 MB — plenty for 4K JPEG/PNG/WebP
 const ALLOWED = {
@@ -49,11 +76,56 @@ export default {
       });
     }
 
+    // --- Latest app version (in-app update alerts) ------------------------
+    if (path === "/api/version" && request.method === "GET") {
+      return json(LATEST);
+    }
+
+    // --- Update APK proxy --------------------------------------------------
+    // Stream the GitHub release APK through this worker. The phone already
+    // reaches workers.dev for the feed/version check, so this avoids the
+    // on-device failures seen downloading straight from GitHub's asset host.
+    if (
+      path === "/api/update.apk" &&
+      (request.method === "GET" || request.method === "HEAD")
+    ) {
+      const upstream = await fetch(LATEST.githubApkUrl, {
+        method: request.method,
+        redirect: "follow",
+        headers: { "User-Agent": "NviimeWalls-UpdateProxy" },
+      }).catch(() => null);
+      if (!upstream || !upstream.ok) {
+        return json(
+          { error: `upstream download failed: HTTP ${upstream?.status ?? "network"}` },
+          502
+        );
+      }
+      const headers = new Headers();
+      headers.set("Content-Type", "application/vnd.android.package-archive");
+      headers.set(
+        "Content-Disposition",
+        `attachment; filename="NviimeWalls-${LATEST.publicVersion}.apk"`
+      );
+      const len = upstream.headers.get("content-length");
+      if (len) headers.set("Content-Length", len);
+      headers.set("Cache-Control", "no-store");
+      headers.set("Access-Control-Allow-Origin", "*");
+      return new Response(request.method === "HEAD" ? null : upstream.body, {
+        status: 200,
+        headers,
+      });
+    }
+
     // --- Feed -------------------------------------------------------------
     if (path === "/api/wallpapers" && request.method === "GET") {
+      await env.DB.prepare(
+        "CREATE TABLE IF NOT EXISTS wallpaper_stats (id TEXT PRIMARY KEY, views INTEGER DEFAULT 0, downloads INTEGER DEFAULT 0)"
+      ).run();
       const { results } = await env.DB.prepare(
-        "SELECT id, title, category, width, height, size, created, r2_key FROM wallpapers " +
-          "WHERE status = 'approved' ORDER BY created DESC LIMIT 100"
+        "SELECT w.id, w.title, w.category, w.width, w.height, w.size, w.created, w.r2_key, " +
+          "COALESCE(s.views, 0) AS views, COALESCE(s.downloads, 0) AS downloads " +
+          "FROM wallpapers w LEFT JOIN wallpaper_stats s ON s.id = w.id " +
+          "WHERE w.status = 'approved' ORDER BY w.created DESC LIMIT 500"
       ).all();
       const base = `${url.protocol}//${url.host}`;
       return json(
@@ -81,7 +153,7 @@ export default {
       const isOwner =
         env.OWNER_TOKEN &&
         request.headers.get("X-Upload-Token") === env.OWNER_TOKEN;
-      const CATEGORIES = ["Live","Blossom","Anime","Cars","Birds","Cartoons","Cute","Nature","Space","Architecture","City","Abstract","Other"];
+      const CATEGORIES = ["Live","AMOLED","Blossom","Anime","Shonen","Cars","Birds","Cartoons","Cute","Nature","Space","Architecture","City","Abstract","Other"];
       const rawCat = String(form.get("category") || "Other");
       const category = CATEGORIES.includes(rawCat) ? rawCat : "Other";
       const width = parseInt(form.get("width") || "0", 10) || 0;
@@ -133,6 +205,151 @@ export default {
           "Cache-Control": "public, max-age=31536000, immutable",
           "Access-Control-Allow-Origin": "*",
         },
+      });
+    }
+
+    // --- Wallpaper requests (v1.49 floating Request button) --------------
+    if (path === "/api/request" && request.method === "POST") {
+      const body = await request.json().catch(() => null);
+      if (!body) return json({ error: "expected JSON" }, 400);
+      const CATEGORIES = ["Live","AMOLED","Blossom","Anime","Shonen","Cars","Birds","Cartoons","Cute","Nature","Space","Architecture","City","Abstract","Other"];
+      const category = CATEGORIES.includes(String(body.category||"")) ? String(body.category) : "Other";
+      const description = String(body.description || "").trim().slice(0, 500);
+      const style = String(body.style || "").trim().slice(0, 40);
+      if (description.length < 3) return json({ error: "describe it a little more" }, 400);
+      await env.DB.prepare(
+        "CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, category TEXT, description TEXT, style TEXT, ip_hash TEXT, created INTEGER, status TEXT)"
+      ).run();
+      // Rate limit: max 10/hour per hashed IP (no raw IP stored).
+      const ip = request.headers.get("cf-connecting-ip") || "unknown";
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(ip));
+      const ipHash = [...new Uint8Array(digest)].map(b=>b.toString(16).padStart(2,"0")).join("");
+      const since = Date.now() - 3600_000;
+      const recent = await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM requests WHERE ip_hash = ? AND created > ?"
+      ).bind(ipHash, since).first();
+      if ((recent?.n || 0) >= 10) return json({ error: "too many requests, try later" }, 429);
+      const id = crypto.randomUUID();
+      await env.DB.prepare(
+        "INSERT INTO requests (id, category, description, style, ip_hash, created, status) VALUES (?, ?, ?, ?, ?, ?, 'new')"
+      ).bind(id, category, description, style, ipHash, Date.now()).run();
+      return json({ ok: true, id, category });
+    }
+    if (path === "/api/requests" && request.method === "GET") {
+      if (!env.OWNER_TOKEN || request.headers.get("X-Upload-Token") !== env.OWNER_TOKEN)
+        return json({ error: "unauthorized" }, 401);
+      await env.DB.prepare(
+        "CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, category TEXT, description TEXT, style TEXT, ip_hash TEXT, created INTEGER, status TEXT)"
+      ).run();
+      const { results } = await env.DB.prepare(
+        "SELECT id, category, description, style, created, status FROM requests ORDER BY created DESC LIMIT 200"
+      ).all();
+      return json(results);
+    }
+
+    // --- Views / downloads (v1.54 detail stats) ---------------------------
+    if (path === "/api/stats" && request.method === "POST") {
+      const body = await request.json().catch(() => null);
+      const id = String(body?.id || "");
+      const kind = String(body?.kind || "");
+      if (!id || id.length > 64 || !["view", "download"].includes(kind)) {
+        return json({ error: "expected {id, kind:view|download}" }, 400);
+      }
+      const wall = await env.DB.prepare(
+        "SELECT id FROM wallpapers WHERE id = ? AND status = 'approved'"
+      ).bind(id).first();
+      if (!wall) return json({ error: "not found" }, 404);
+      await env.DB.prepare(
+        "CREATE TABLE IF NOT EXISTS wallpaper_stats (id TEXT PRIMARY KEY, views INTEGER DEFAULT 0, downloads INTEGER DEFAULT 0)"
+      ).run();
+      const col = kind === "view" ? "views" : "downloads";
+      await env.DB.prepare(
+        `INSERT INTO wallpaper_stats (id, views, downloads) VALUES (?, ?, ?) ` +
+          `ON CONFLICT(id) DO UPDATE SET ${col} = ${col} + 1`
+      ).bind(id, kind === "view" ? 1 : 0, kind === "download" ? 1 : 0).run();
+      const row = await env.DB.prepare(
+        "SELECT views, downloads FROM wallpaper_stats WHERE id = ?"
+      ).bind(id).first();
+      return json({ id, views: row?.views || 0, downloads: row?.downloads || 0 });
+    }
+
+    // --- Anonymous install / active-device stats (v1.74) ----------------
+    // Only a random app-generated UUID + app version are stored. No
+    // ANDROID_ID, name, location, IP, or other personal data.
+    if (path === "/api/app-ping" && request.method === "POST") {
+      const body = await request.json().catch(() => null);
+      const installId = String(body?.installId || "").toLowerCase();
+      const versionName = String(body?.versionName || "");
+      const versionCode = body?.versionCode;
+      const uuidOk =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(installId);
+      const versionOk = /^[0-9]+(\.[0-9]+){0,3}$/.test(versionName) && versionName.length <= 16;
+      const codeOk = Number.isInteger(versionCode) && versionCode >= 1 && versionCode <= 100000;
+      if (!uuidOk || !versionOk || !codeOk) {
+        return json({ error: "expected {installId:uuid, versionName, versionCode}" }, 400);
+      }
+      const now = Date.now();
+      await env.DB.prepare(
+        "CREATE TABLE IF NOT EXISTS app_installs (" +
+          "id TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, " +
+          "version_name TEXT NOT NULL, version_code INTEGER NOT NULL, opens INTEGER DEFAULT 1)"
+      ).run();
+      await env.DB.prepare(
+        "INSERT INTO app_installs (id, first_seen, last_seen, version_name, version_code, opens) " +
+          "VALUES (?, ?, ?, ?, ?, 1) " +
+          "ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen, " +
+          "version_name = excluded.version_name, version_code = excluded.version_code, " +
+          "opens = opens + 1"
+      ).bind(installId, now, now, versionName, versionCode).run();
+      return json({ ok: true });
+    }
+    if (path === "/api/app-stats" && request.method === "GET") {
+      if (!env.OWNER_TOKEN || request.headers.get("X-Upload-Token") !== env.OWNER_TOKEN)
+        return json({ error: "unauthorized" }, 401);
+      await env.DB.prepare(
+        "CREATE TABLE IF NOT EXISTS app_installs (" +
+          "id TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, " +
+          "version_name TEXT NOT NULL, version_code INTEGER NOT NULL, opens INTEGER DEFAULT 1)"
+      ).run();
+      const now = Date.now();
+      const day = 24 * 3600_000;
+      const totals = await env.DB.prepare(
+        "SELECT COUNT(*) AS total, " +
+          "SUM(CASE WHEN last_seen >= ? THEN 1 ELSE 0 END) AS active24h, " +
+          "SUM(CASE WHEN last_seen >= ? THEN 1 ELSE 0 END) AS active7d, " +
+          "SUM(CASE WHEN last_seen >= ? THEN 1 ELSE 0 END) AS active30d " +
+          "FROM app_installs"
+      ).bind(now - day, now - 7 * day, now - 30 * day).first();
+      const { results } = await env.DB.prepare(
+        "SELECT version_name, version_code, COUNT(*) AS n FROM app_installs " +
+          "GROUP BY version_name, version_code ORDER BY version_code DESC, version_name DESC"
+      ).all();
+      const total = totals?.total || 0;
+      const pct = (n) => total > 0 ? Math.round((n / total) * 100) : 0;
+      const versions = [];
+      results.slice(0, 2).forEach((r, i) => {
+        versions.push({
+          label: `v${r.version_name}` + (i === 0 && r.version_name === LATEST.versionName ? " · new" : ""),
+          versionName: r.version_name,
+          versionCode: r.version_code,
+          count: r.n,
+          percent: pct(r.n),
+        });
+      });
+      const older = results.slice(2).reduce((sum, r) => sum + r.n, 0);
+      if (older > 0) {
+        versions.push({
+          label: "Older versions", versionName: "", versionCode: 0,
+          count: older, percent: pct(older),
+        });
+      }
+      return json({
+        total,
+        active24h: totals?.active24h || 0,
+        active7d: totals?.active7d || 0,
+        active30d: totals?.active30d || 0,
+        versions,
+        generatedAt: now,
       });
     }
 
