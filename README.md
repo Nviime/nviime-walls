@@ -7,7 +7,7 @@
 ![Nviime Walls emblem](logo-emblem.png)
 
 An Android wallpaper app for HD and 4K wallpapers that can be uploaded and
-shared online. Current version: **v1.49** (versionCode 76).
+shared online. Current version: **v1.50** (versionCode 77).
 
 Package: `com.nviime.walls` · minSdk 26 · targetSdk 34 · Kotlin, no AndroidX,
 no Gradle (manual kotlinc pipeline, see below).
@@ -94,7 +94,7 @@ export KS_PASS='your keystore password'
 ./build.sh
 ```
 
-This produces `NviimeWalls-v1.75.apk`, verified with `apksigner verify`.
+This produces `NviimeWalls-v1.76.apk`, verified with `apksigner verify`.
 Keep the same signing key for every release so new builds install over the
 previous one and preserve uploads and favorites. The keystore and its
 password are gitignored and must never be committed.
