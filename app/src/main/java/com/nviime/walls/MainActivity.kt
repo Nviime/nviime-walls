@@ -84,27 +84,39 @@ import java.util.concurrent.Executors
 import kotlin.math.max
 
 /**
- * v1.63 preview v15: clean rim only on wide surfaces — no arc,
- * no sheen line across panels/cards/dock ("Bunch of lines").
- * No light/dark shadows, no halo, no bold border (his correction:
- * "I dont want shadow around my icons"). Used by panels/cards/
- * fields/badges/dock pill.
+ * v1.75 preview v32 (his layered-disc photo, no dots): soft
+ * stacked-disc button material — three concentric soft layers,
+ * no hard rings, no inner lines/arcs. This helper draws the
+ * outer + middle bands INSIDE [rect] (for surfaces without a
+ * reserved halo: liquid-glass rows/cards, rounded() pills);
+ * the caller then fills the inner face inset by the same band
+ * width. Returns the band width used.
  */
-private fun drawNeumorphicEdge(
-    canvas: Canvas, rect: RectF, radius: Float, density: Float
-) {
-    if (rect.width() <= 0f || rect.height() <= 0f) return
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    paint.color = 0xFF7D8189.toInt(); paint.alpha = 160
-    paint.strokeWidth = density * 1f
-    val bi = paint.strokeWidth / 2f + density * 0.4f
-    canvas.drawRoundRect(
-        RectF(rect.left + bi, rect.top + bi, rect.right - bi, rect.bottom - bi),
-        max(radius - bi, 0f), max(radius - bi, 0f), paint
-    )
-    // v1.64 v16: NO arc/line anywhere — wide surfaces and icon
-    // circles/pills alike get a clean rim only ("I don't want
-    // lines on my circles").
+private fun layeredBandWidth(rect: RectF, density: Float): Float =
+    minOf(4.6f * density, minOf(rect.width(), rect.height()) * 0.09f).coerceAtLeast(0f)
+
+private fun drawLayeredBands(
+    canvas: Canvas, rect: RectF, radius: Float, density: Float,
+    outerColor: Int, midColor: Int
+): Float {
+    if (rect.width() <= 0f || rect.height() <= 0f) return 0f
+    val bw = layeredBandWidth(rect, density)
+    if (bw <= 0f) return 0f
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    // Soft edges: faint wider pass under each band, no hard ring.
+    fun band(inset: Float, color: Int) {
+        for ((extra, alpha) in listOf(1.4f * density to 55, 0.7f * density to 110, 0f to 255)) {
+            val i = (inset - extra).coerceAtLeast(0f)
+            paint.color = color; paint.alpha = alpha
+            canvas.drawRoundRect(
+                RectF(rect.left + i, rect.top + i, rect.right - i, rect.bottom - i),
+                max(radius - i, 0f), max(radius - i, 0f), paint
+            )
+        }
+    }
+    band(0f, outerColor)
+    band(bw / 2f, midColor)
+    return bw
 }
 
 class MainActivity : Activity() {
@@ -997,10 +1009,11 @@ class MainActivity : Activity() {
 
     // ---------- UI helpers ----------
 
-    /** v1.61 v13: every rounded() surface (badges, DEV, N-new,
-     *  category pill, HD & 4K, description field, card faces)
-     *  carries the neumorphic edge — light top-left, dark
-     *  bottom-right, tight border — inside its bounds. */
+    /** v1.75 v32: every rounded() surface (badges, DEV, N-new,
+     *  LIVE pill, headline pill, card faces, stats bars) carries
+     *  the soft layered-disc material inside its bounds: outer +
+     *  middle bands, flat inner face, no rim line. Pressed sinks
+     *  the face darker; bands stay. */
     private class NeumorphicRoundedDrawable(
         private val density: Float,
         private val fillColor: Int,
@@ -1008,21 +1021,47 @@ class MainActivity : Activity() {
         private val strokeColor: Int?
     ) : Drawable() {
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL; color = fillColor
+            style = Paint.Style.FILL
         }
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE; strokeWidth = density
             if (strokeColor != null) color = strokeColor
+        }
+        private var pressedState = false
+        override fun isStateful(): Boolean = true
+        override fun onStateChange(state: IntArray): Boolean {
+            val p = state.contains(android.R.attr.state_pressed)
+            if (p != pressedState) { pressedState = p; invalidateSelf(); return true }
+            return false
+        }
+        private fun darken(color: Int, f: Float): Int {
+            val r = (Color.red(color) * f).toInt()
+            val g = (Color.green(color) * f).toInt()
+            val b = (Color.blue(color) * f).toInt()
+            return Color.rgb(r, g, b)
         }
         override fun draw(canvas: Canvas) {
             val b = bounds
             if (b.width() <= 0 || b.height() <= 0) return
             val rect = RectF(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat())
             val r = minOf(radiusDp * density, rect.height() / 2f)
-            canvas.drawRoundRect(rect, r, r, fillPaint)
-            drawNeumorphicEdge(canvas, rect, r, density)
+            // Layer tones: exact preview tones for pink/black/light,
+            // derived darker bands for any other fill (cards/bars).
+            val (outer, mid) = when (fillColor) {
+                0xFF84223C.toInt() -> 0xFF541527.toInt() to 0xFF6C1C32.toInt()
+                Color.BLACK -> 0xFF0A0A0B.toInt() to 0xFF050506.toInt()
+                0xFFE8EAEC.toInt() -> 0xFFCDCFD4.toInt() to 0xFFE4E5E9.toInt()
+                else -> darken(fillColor, 0.72f) to darken(fillColor, 0.86f)
+            }
+            val bw = drawLayeredBands(canvas, rect, r, density, outer, mid)
+            fillPaint.color = if (pressedState) darken(fillColor, 0.78f) else fillColor
+            canvas.drawRoundRect(
+                RectF(rect.left + bw, rect.top + bw, rect.right - bw, rect.bottom - bw),
+                max(r - bw, 0f), max(r - bw, 0f), fillPaint
+            )
             if (strokeColor != null) {
-                val i = strokePaint.strokeWidth / 2f
+                // AMOLED black badge keeps its pink rim on the face.
+                val i = bw + strokePaint.strokeWidth / 2f
                 canvas.drawRoundRect(
                     RectF(rect.left + i, rect.top + i, rect.right - i, rect.bottom - i),
                     max(r - i, 0f), max(r - i, 0f), strokePaint
@@ -1114,57 +1153,38 @@ class MainActivity : Activity() {
         override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
-    /** v1.55 buttons exactly like Nviime's circled photo: matte
-     *  charcoal radial-gradient face (lighter upper-centre, darker
-     *  edge), thin medium-grey rim. Soft shadow comes from view
-     *  elevation. Pink variant keeps his #84223C. Not the icons —
-     *  the circle/button itself. radiusDp: -1 circle, -2 stadium. */
+    /** v1.75 preview v32 (his layered-disc photo, approved
+     *  "Build soft dark layered, rollback ready"): every button
+     *  is three soft concentric layers like the photo, no dots,
+     *  no hard rings, no inner lines/arcs. Halo surfaces draw
+     *  outer (~0.078 of face, max 4.6dp) + middle (half) layers
+     *  expanded into the existing 15%-of-face reserve, so inner
+     *  faces keep exact size/place and neighbours never touch;
+     *  soft shadow bottom-right, faint light top-left. Non-halo
+     *  surfaces (slide track/thumb/check, dock pill) draw the
+     *  same layers as inset bands inside their bounds. Pressed:
+     *  inner face sinks darker, outer layers stay. Tones are
+     *  the preview's: dark (36,37,41)/(45,46,51)/(55,56,62),
+     *  pink (84,21,39)/(108,28,50)/#84223C, black layered with
+     *  pink rim (AMOLED chip), white thumb light layered.
+     *  radiusDp: -1 circle, -2 stadium. */
     private class CharcoalDrawable(
         private val density: Float,
         private val radiusDp: Int,
         private val pink: Boolean = false,
         private val rimColor: Int = if (pink) 0xFF9A7E88.toInt() else 0xFF7D8189.toInt(),
-        /** v1.57 bold shadow v9: bold dark border/halo around the
-         *  FULL circle on all sides, like his photo. v1.56 drew it
-         *  with setShadowLayer inside a box exactly the circle's
-         *  size, so it was clipped at the circle's edge and he
-         *  could not see it. Now the halo is drawn INSIDE reserved
-         *  space: bounds = face + 15% of face diameter on every
-         *  side, call sites enlarge the box so the face keeps its
-         *  size. Two passes like preview v9: black alpha 245
-         *  expanded 7.5% blurred 7.5%, then alpha 230 expanded
-         *  4.5% blurred 4.5% (of face diameter), zero offset. */
         private val halo: Boolean = false,
-        /** Darker face for the dock pill behind the circles, so
-         *  the circles + their shadow read against it (preview v6). */
         private val darker: Boolean = false,
-        /** White face (slide thumb) with the same bold halo. */
         private val white: Boolean = false,
-        /** v1.61 v13: neumorphic edge inside the face (dock pill —
-         *  no reserved space around it, face keeps full bounds). */
         private val edgeShadow: Boolean = false,
-        /** v1.68 v21: true-black face + pink rim (AMOLED section chip), same reserve/size as other chips. */
         private val black: Boolean = false
     ) : Drawable() {
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
-        private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = rimColor
-            strokeWidth = 1f * density
-        }
         private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
-        private var cachedBounds: Rect? = null
-        private var cachedShader: RadialGradient? = null
-        private var cachedRimShader: LinearGradient? = null
-        private var cachedRimPressedShader: LinearGradient? = null
-        /** v1.73 preview v28 (his CSS, approved): pressed =
-         *  inset shadows, the circle/pill sinks in while tapped
-         *  (CSS :active). State comes from the host view; nested
-         *  circles use duplicateParentState. */
         private var pressedState = false
         override fun isStateful(): Boolean = true
         override fun onStateChange(state: IntArray): Boolean {
@@ -1176,13 +1196,6 @@ class MainActivity : Activity() {
             }
             return false
         }
-        private fun radius(b: Rect): Float = when (radiusDp) {
-            -1 -> minOf(b.width(), b.height()) / 2f
-            -2 -> b.height() / 2f
-            else -> minOf(radiusDp * density, b.height() / 2f)
-        }
-        /** Face rect: bounds inset by the halo reserve (15% of
-         *  face diameter) when halo is on, else the full bounds. */
         private fun faceRect(b: Rect): RectF {
             if (!halo) return RectF(
                 b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat()
@@ -1194,136 +1207,111 @@ class MainActivity : Activity() {
                 b.right - reserve, b.bottom - reserve
             )
         }
+        // outer, middle, face, pressed face
+        private fun tones(): IntArray = when {
+            white -> intArrayOf(
+                0xFFCDCFD4.toInt(), 0xFFE4E5E9.toInt(),
+                0xFFF3F3F6.toInt(), 0xFFD6D7DC.toInt()
+            )
+            black -> intArrayOf(
+                0xFF0A0A0B.toInt(), 0xFF050506.toInt(),
+                0xFF000000.toInt(), 0xFF000000.toInt()
+            )
+            pink -> intArrayOf(
+                0xFF541527.toInt(), 0xFF6C1C32.toInt(),
+                0xFF84223C.toInt(), 0xFF681C30.toInt()
+            )
+            darker -> intArrayOf(
+                0xFF18191C.toInt(), 0xFF1E1F23.toInt(),
+                0xFF242529.toInt(), 0xFF1A1B1E.toInt()
+            )
+            else -> intArrayOf(
+                0xFF242529.toInt(), 0xFF2D2E33.toInt(),
+                0xFF37383E.toInt(), 0xFF28292E.toInt()
+            )
+        }
         override fun draw(canvas: Canvas) {
             val b = bounds
             if (b.width() <= 0 || b.height() <= 0) return
             val rect = faceRect(b)
             val faceDia = minOf(rect.width(), rect.height())
+            if (faceDia <= 0f) return
             val r = when (radiusDp) {
                 -1 -> faceDia / 2f
                 -2 -> rect.height() / 2f
                 else -> minOf(radiusDp * density, rect.height() / 2f)
             }
-            // v1.73 preview v28 (his CSS recipe, approved on a
-            // real screen; replaces v1.70 v24 softer light both
-            // sides): neumorphic AROUND every icon circle/pill —
-            // soft LIGHT top-left, DARK shadow bottom-right
-            // (CSS: -8px -8px 16px light, 8px 8px 16px dark),
-            // inside the existing 15%-of-face reserve so nothing
-            // clips and faces keep exact size/place. Pressed
-            // (:active) drops the outer pair and sinks in with
-            // inset shadows instead (drawn after the face).
-            // Preview v28 colours: light 74,79,90, dark 3,3,5,
-            // pink light 172,78,106. No bold border/halo ring.
-            val lightCol = if (pink) 0xFFAC4E6A.toInt() else 0xFF4A4F5A.toInt()
-            val darkCol = 0xFF030305.toInt()
-            if (halo && !pressedState && faceDia > 0f) {
-                val offset = faceDia * 0.055f
-                val blur = max(faceDia * 0.09f, 1f)
-                // Wide soft pass, then a tighter pass for definition.
-                for (pass in 0..1) {
-                    val o = if (pass == 0) offset else offset * 0.5f
-                    val bl = if (pass == 0) blur else blur * 0.45f
-                    shadowPaint.style = Paint.Style.FILL
+            val t = tones()
+            fun layer(exp: Float, color: Int) {
+                // Soft edge: faint wider passes under the layer.
+                for ((extra, alpha) in listOf(
+                    1.4f * density to 55, 0.7f * density to 110, 0f to 255
+                )) {
+                    val e = exp + extra
+                    fillPaint.color = color; fillPaint.alpha = alpha
+                    canvas.drawRoundRect(
+                        RectF(rect.left - e, rect.top - e, rect.right + e, rect.bottom + e),
+                        r + e, r + e, fillPaint
+                    )
+                }
+            }
+            if (halo) {
+                val outerExp = minOf(4.6f * density, faceDia * 0.078f)
+                if (!pressedState) {
+                    // Soft shadow bottom-right, faint light top-left.
+                    val blur = max(faceDia * 0.09f, 1f)
                     shadowPaint.maskFilter =
-                        BlurMaskFilter(bl, BlurMaskFilter.Blur.NORMAL)
-                    // Bottom-right: dark shadow.
-                    shadowPaint.color = darkCol
-                    shadowPaint.alpha = if (pass == 0) 205 else 150
+                        BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL)
+                    shadowPaint.color = 0xFF030305.toInt()
+                    shadowPaint.alpha = 170
+                    val so = outerExp + faceDia * 0.03f
                     canvas.drawRoundRect(
-                        RectF(rect.left + o, rect.top + o, rect.right + o, rect.bottom + o),
-                        r, r, shadowPaint
+                        RectF(
+                            rect.left - outerExp + so * 0.6f, rect.top - outerExp + so,
+                            rect.right + outerExp + so * 0.6f, rect.bottom + outerExp + so
+                        ),
+                        r + outerExp, r + outerExp, shadowPaint
                     )
-                    // Top-left: soft light.
-                    shadowPaint.color = lightCol
-                    shadowPaint.alpha = if (pass == 0) 150 else 95
+                    shadowPaint.color =
+                        if (pink) 0xFFAC4E6A.toInt() else 0xFF606672.toInt()
+                    shadowPaint.alpha = 70
                     canvas.drawRoundRect(
-                        RectF(rect.left - o, rect.top - o, rect.right - o, rect.bottom - o),
-                        r, r, shadowPaint
+                        RectF(
+                            rect.left - outerExp - so * 0.5f, rect.top - outerExp - so * 0.7f,
+                            rect.right + outerExp - so * 0.5f, rect.bottom + outerExp - so * 0.7f
+                        ),
+                        r + outerExp, r + outerExp, shadowPaint
                     )
+                    shadowPaint.maskFilter = null
                 }
-                shadowPaint.maskFilter = null
-            }
-            if (cachedBounds != b) {
-                cachedBounds = Rect(b)
-                cachedShader = RadialGradient(
-                    rect.centerX(), rect.top + rect.height() * 0.30f,
-                    max(max(rect.width(), rect.height()) * 0.78f, 1f),
-                    when {
-                        white -> intArrayOf(0xFFFFFFFF.toInt(), 0xFFF2F2F2.toInt(), 0xFFD9D9D9.toInt())
-                        black -> intArrayOf(0xFF050505.toInt(), 0xFF000000.toInt(), 0xFF000000.toInt())
-                        pink -> intArrayOf(0xFFB83256.toInt(), 0xFF84223C.toInt(), 0xFF5E1629.toInt())
-                        darker -> intArrayOf(0xFF2B2D32.toInt(), 0xFF1E1F23.toInt(), 0xFF141518.toInt())
-                        else -> intArrayOf(0xFF34363C.toInt(), 0xFF2A2B30.toInt(), 0xFF24252A.toInt())
-                    },
-                    floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
-                )
-                // Edge bevel only at the rim: v1.73 v28 light
-                // top-left fading to dark bottom-right, matching
-                // the outer pair; pressed flips it (dark
-                // top-left, light bottom-right) like the inset
-                // shadows. Nothing inside the rim at rest — no
-                // lines/arcs inside any circle.
-                val rimCols = when {
-                    white -> intArrayOf(0xFFFFFFFF.toInt(), 0xFFC9CCD0.toInt(), 0xFF9AA0A6.toInt())
-                    black -> intArrayOf(0xFFA04A64.toInt(), 0xFF6B2A3F.toInt(), 0xFF2A1219.toInt())
-                    pink -> intArrayOf(0xFF9A5A70.toInt(), 0xFF5E2A3C.toInt(), 0xFF2E141D.toInt())
-                    else -> intArrayOf(0xFF6B707A.toInt(), 0xFF43464E.toInt(), 0xFF17181B.toInt())
-                }
-                cachedRimShader = LinearGradient(
-                    rect.left, rect.top, rect.right, rect.bottom,
-                    rimCols, floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
-                )
-                cachedRimPressedShader = LinearGradient(
-                    rect.left, rect.top, rect.right, rect.bottom,
-                    intArrayOf(rimCols[2], rimCols[1], rimCols[0]),
-                    floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
+                layer(outerExp, t[0])
+                layer(outerExp / 2f, t[1])
+                layer(0f, if (pressedState) t[3] else t[2])
+            } else {
+                // No reserve (slide track/thumb/check, dock pill):
+                // same three layers as inset bands inside bounds.
+                val bw = drawLayeredBands(canvas, rect, r, density, t[0], t[1])
+                fillPaint.color = if (pressedState) t[3] else t[2]
+                fillPaint.alpha = 255
+                canvas.drawRoundRect(
+                    RectF(rect.left + bw, rect.top + bw, rect.right - bw, rect.bottom - bw),
+                    max(r - bw, 0f), max(r - bw, 0f), fillPaint
                 )
             }
-            fillPaint.shader = cachedShader
-            canvas.drawRoundRect(rect, r, r, fillPaint)
-            if (pressedState && faceDia > 0f) {
-                // v1.73 v28 pressed inset (CSS :active inset
-                // 4px 4px 8px dark, inset -4px -4px 8px light):
-                // blurred stroke outlines shifted inside the
-                // clipped face — dark band inside top-left,
-                // light band inside bottom-right. The circle/
-                // pill reads pushed into the surface.
-                canvas.save()
-                val clip = Path().apply { addRoundRect(rect, r, r, Path.Direction.CW) }
-                canvas.clipPath(clip)
-                val o = faceDia * 0.045f
+            if (black) {
+                // AMOLED chip: pink rim on the true-black face.
+                val inset = if (halo) 0f else layeredBandWidth(rect, density)
                 shadowPaint.style = Paint.Style.STROKE
-                shadowPaint.strokeWidth = faceDia * 0.18f
-                shadowPaint.maskFilter = BlurMaskFilter(
-                    max(faceDia * 0.07f, 1f), BlurMaskFilter.Blur.NORMAL
-                )
-                shadowPaint.color = darkCol
-                shadowPaint.alpha = 235
+                shadowPaint.strokeWidth = density
+                shadowPaint.color = 0xFF84223C.toInt()
+                shadowPaint.alpha = 255
+                val i = inset + shadowPaint.strokeWidth / 2f
                 canvas.drawRoundRect(
-                    RectF(rect.left + o, rect.top + o, rect.right + o, rect.bottom + o),
-                    r, r, shadowPaint
+                    RectF(rect.left + i, rect.top + i, rect.right - i, rect.bottom - i),
+                    max(r - i, 0f), max(r - i, 0f), shadowPaint
                 )
-                shadowPaint.color = lightCol
-                shadowPaint.alpha = 200
-                canvas.drawRoundRect(
-                    RectF(rect.left - o, rect.top - o, rect.right - o, rect.bottom - o),
-                    r, r, shadowPaint
-                )
-                shadowPaint.maskFilter = null
                 shadowPaint.style = Paint.Style.FILL
-                canvas.restore()
             }
-            edgePaint.shader = if (pressedState) cachedRimPressedShader else cachedRimShader
-            val inset = edgePaint.strokeWidth / 2f
-            canvas.drawRoundRect(
-                RectF(rect.left + inset, rect.top + inset, rect.right - inset, rect.bottom - inset),
-                max(r - inset, 0f), max(r - inset, 0f), edgePaint
-            )
-            // v1.64 v16 kept: NO lines/arcs inside any circle or
-            // pill ("I don't want lines on my circles"). The
-            // neumorphic effect is around the face only; inside
-            // the rim is just the icon/text itself.
         }
         override fun getOutline(outline: Outline) {
             val f = faceRect(bounds)
@@ -1338,7 +1326,7 @@ class MainActivity : Activity() {
             fillPaint.colorFilter = colorFilter; invalidateSelf()
         }
         @Deprecated("Deprecated in Java")
-        override fun getOpacity(): Int = PixelFormat.OPAQUE
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
     /** v1.58: bold halo on EVERY charcoal button/icon (his
@@ -1415,6 +1403,13 @@ class MainActivity : Activity() {
         private var cachedFillShader: LinearGradient? = null
         private var cachedFallbackShader: LinearGradient? = null
         private var cachedCircleSheen: RadialGradient? = null
+        private var pressedState = false
+        override fun isStateful(): Boolean = true
+        override fun onStateChange(state: IntArray): Boolean {
+            val p = state.contains(android.R.attr.state_pressed)
+            if (p != pressedState) { pressedState = p; invalidateSelf(); return true }
+            return false
+        }
 
         companion object {
             /** True while recording a backdrop: glass inside the captured
@@ -1537,17 +1532,22 @@ class MainActivity : Activity() {
                 canvas.drawRect(rect, circleSheenPaint)
             }
             canvas.restore()
-            val inset = edgePaint.strokeWidth / 2f
-            canvas.drawRoundRect(
-                RectF(rect.left + inset, rect.top + inset, rect.right - inset, rect.bottom - inset),
-                max(r - inset, 0f), max(r - inset, 0f), edgePaint
+            // v1.75 v32: soft layered bands on EVERY liquid-glass
+            // surface (search field, Settings rows/cards, detail
+            // card, Requests/App stats cards, dialog cards) —
+            // outer + middle dark layers, tint face inset inside,
+            // no rim line. Pressed sinks the face darker.
+            val bw = drawLayeredBands(
+                canvas, rect, r, density,
+                0xFF18191C.toInt(), 0xFF242529.toInt()
             )
-            // v1.61 v13: neumorphic edge on EVERY liquid-glass
-            // surface (Latest panel, detail card, Settings hero/
-            // Developer/grouped cards, Requests cards, search
-            // field, request/update/progress dialog cards) —
-            // v1.60 left these flat ("not on all icons").
-            drawNeumorphicEdge(canvas, rect, r, density)
+            fillPaint.shader = if (blurred || backdrop == null) cachedFillShader else cachedFallbackShader
+            fillPaint.alpha = if (pressedState) 205 else 255
+            canvas.drawRoundRect(
+                RectF(rect.left + bw, rect.top + bw, rect.right - bw, rect.bottom - bw),
+                max(r - bw, 0f), max(r - bw, 0f), fillPaint
+            )
+            fillPaint.alpha = 255
         }
 
         override fun getOutline(outline: Outline) {
